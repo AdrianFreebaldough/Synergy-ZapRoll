@@ -1,5 +1,7 @@
 # CCS Summit attendance form integration guide
 
+For CCS Summit, open *Config → Check-in → Attendance sessions* and use the QR beside each configured session. The QR uses the saved hosted webform link. A hosted Summit session requires the roster migration and the hosted-session attendance migration on the database used by the webform's ZapRoll API.
+
 Build one web form at /forms/{sessionId}?type=attendance and use a separate QR for each session. The UUID in the path is the ZapRoll session ID. Load the session title and saved questions from the ZapRoll API on each visit so admins can update the form and schedule from ZapRoll. The forms server sends check-ins to ZapRoll, which applies attendance hours, capacity, and duplicate handling.
 
 ## Connect the forms server
@@ -34,7 +36,7 @@ Example 200 response for a session with one extra question. The question and wal
     "eventId": "dd191aad-6220-4683-96e0-c82e051acb9c",
     "sessionId": "bde8d1a2-b528-483b-9542-d15fabff3cd5",
     "eventName": "CCS Summit 2026",
-    "sessionTitle": "CCS Summit Opening morning",
+    "sessionTitle": "CCS Summit Opening Morning Session",
     "title": "Session attendance",
     "pages": [
       {
@@ -59,6 +61,32 @@ Example 200 response for a session with one extra question. The question and wal
 
 Render sessionTitle, the template title, then each page’s title, description, and questions in order. Use the question id as the answer key. Render header as display text. Use subtype for text, options and hasOther for choice, and statements and likertScaleType for Likert. The builder also supports rating, privacy, and signature. Reuse the forms app’s renderer for the saved question types. A page with an empty questions array can still collect check-in identity. Validate required answers and choice values on the forms server against the saved template. ZapRoll checks that answers is an object and saves it on the first successful check-in. [Template builder](frontend/src/screens/EvaluationFormScreen.tsx#L42) · [Attendance answers migration](supabase/migrations/20261122152521_session_attendance_templates.sql)
 
+For CCS Summit the response includes registrationRequired: true. Each session template includes:
+- check_in_instructions (header) — session venue and instructions
+- participant_type (choice, required) — "Student (Check in with Student Number)" or "Faculty / Alumni / Other (Check in with Registration Email)"
+- student_number (text, short, required: true, showIf: { questionId: "participant_type", equals: "Student (Check in with Student Number)" }) — submit as top-level student_number (no email)
+- email (text, email, required: true, showIf: { questionId: "participant_type", equals: "Faculty / Alumni / Other (Check in with Registration Email)" }) — submit as top-level email (no OTP verification needed, no student_number)
+- attendance_confirmation (choice, required) — physical presence confirmation
+
+### Generic conditional visibility (showIf)
+
+Any question in a ZapRoll form template (pre-registration, attendance, or evaluation) may include an optional showIf rule:
+
+"showIf": { "questionId": "participant_type", "equals": "Student (Check in with Student Number)" }
+
+Implement one generic visibility helper in the webform renderer so event-specific logic never has to be hardcoded:
+
+const isVisible = (q, values) =>
+  !q.showIf || values[q.showIf.questionId] === q.showIf.equals;
+
+- Only render, validate (required), and submit questions where isVisible(question, values) is true.
+- Clear a hidden question’s value when its condition becomes false.
+- For attendance submissions, send whichever visible identity field was filled (student_number or email) at the top level of POST /api/event-workspace/{eventId}/submissions/attendance, and place the remaining visible answers in answers.
+
+ZapRoll requires a participant on the scanned session's roster for both methods. Omit walk-in controls when registrationRequired is true.
+
+The organizer app also offers *Staff check-in* beside an open Summit session. After confirming the participant’s identity in person, staff submit a student number or registration email. The admin-only endpoint POST /api/event-workspace/{eventId}/sessions/{sessionId}/staff-checkin uses the same roster, attendance window, and capacity checks as the public form.
+
 | GET result | Web page behavior |
 | --- | --- |
 | 200 | Render the saved form. This status indicates check-in is open at the time of the read. |
@@ -81,21 +109,28 @@ The session list includes closed and unconfigured sessions. A saved attendance_u
 
 ## Submit attendance from the forms server
 
-Send POST /api/event-workspace/{eventId}/submissions/attendance with Content-Type: application/json and X-ZapRoll-Forms-Key. Use the event and session IDs from the published form definition. Keep the verified email in the forms app’s server-side verification session. When the browser submits the page, validate its answers and use the verified address from that session.
+Send POST /api/event-workspace/{eventId}/submissions/attendance with Content-Type: application/json and X-ZapRoll-Forms-Key. Use the event and session IDs from the published form definition. Send *either* student_number *or* email at the top level — never both (sending both returns 400).
 
-*Pre-registered student.* Send the student number as a string to preserve leading zeros. ZapRoll matches it to a Student pre-registration for this event, ignoring case and spaces and normalizing dashes. This path takes student_number by itself as identity. Use a generic confirmation and direct unmatched students to the event desk or verified-email flow.
+*Pre-registered student.* Send the student number as a string to preserve leading zeros. ZapRoll matches it to a Student pre-registration on this session’s roster, ignoring case and spaces and normalizing dashes. Use a generic confirmation and direct unmatched students to the registration-email option or the check-in desk.
 
 {
   "session_id": "bde8d1a2-b528-483b-9542-d15fabff3cd5",
   "student_number": "26-0042",
-  "answers": { "section": "SBIT-1A" }
+  "answers": {
+    "participant_type": "Student (Check in with Student Number)",
+    "attendance_confirmation": "I confirm that I am physically present at this session."
+  }
 }
 
-*Verified email.* Send session_id and email for an existing registrant. ZapRoll uses their saved role and details. For a first-time walk-in, also collect full_name, a role_id from the same event, and role-required metadata. A summit Student walk-in supplies student_college and student_number inside metadata. Display walkinsOpenAt when relevant and allow existing pre-registrants to use verified email during the regular check-in window.
+*Registration email (Faculty / Alumni / Other, or Student fallback).* Send session_id and email matching the email address used during pre-registration (no OTP or email verification is required by ZapRoll). ZapRoll uses their saved role and details. At other events that allow first-time walk-ins (registrationRequired not set), also collect full_name, a role_id from the same event, and role-required metadata.
 
 {
   "session_id": "bde8d1a2-b528-483b-9542-d15fabff3cd5",
-  "email": "verified-test@example.org"
+  "email": "participant@example.org",
+  "answers": {
+    "participant_type": "Faculty / Alumni / Other (Check in with Registration Email)",
+    "attendance_confirmation": "I confirm that I am physically present at this session."
+  }
 }
 
 Either path can include an answers object keyed by question ID. Omit it when there are no answers to save. Show success for 201 and 200 using data.checkin_id and data.checked_in_at if the page needs a receipt. A 200 reuses the existing check-in and its original answers. Keep student numbers out of URLs and request logs, and limit repeated attempts at the forms server for the staffed student-number check-in flow.

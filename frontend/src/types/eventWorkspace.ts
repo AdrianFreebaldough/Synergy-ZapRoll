@@ -17,6 +17,9 @@ export interface EventWorkspaceConfigResponse {
     event: EventWorkspaceEvent;
     roles: EventWorkspaceRole[];
     sessions?: EventWorkspaceSession[];
+    participantCategories?: Array<{ value: string; label?: string; roleId: string; hasOther?: boolean }>;
+    sessionChoices?: Array<{ id?: string; session_id?: string; value?: string; label?: string; day: number | string; venue?: string }>;
+    form?: EventWorkspaceRoleFormResponse['data'];
     [key: string]: unknown;
   };
 }
@@ -77,7 +80,8 @@ export interface EventWorkspaceRoleFormResponse {
 }
 
 export interface PreRegistrationPayload {
-  full_name: string;
+  full_name?: string;
+  email?: string;
   role_id: string;
   metadata: Record<string, unknown>;
 }
@@ -110,9 +114,14 @@ export interface AttendanceFormResponse {
     eventId: string;
     sessionId: string;
     eventName?: string;
+    eventTimezone?: string;
     sessionTitle?: string;
+    startsAt?: string | null;
+    endsAt?: string | null;
+    venueName?: string;
     title?: string;
     description?: string;
+    attendance_template?: unknown;
     identity?: Record<string, unknown>;
     requiredFields?: string[];
     pages: AttendancePage[];
@@ -124,7 +133,7 @@ export interface AttendanceFormResponse {
 export interface AttendanceSubmissionPayload {
   session_id: string;
   checkin_mode?: 'student-checkin';
-  identity_mode: 'student_number' | 'verified_email';
+  identity_mode?: 'student_number' | 'verified_email';
   student_number?: string;
   full_name?: string;
   role_id?: string;

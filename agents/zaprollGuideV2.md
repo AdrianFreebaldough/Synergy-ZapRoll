@@ -7,10 +7,9 @@ Build one public CCS Summit registration page with **Participant category** as a
 | Setting | Where | Value |
 | --- | --- | --- |
 | ZapRoll API origin | Forms server configuration, for example `ZAPROLL_API_BASE_URL` | `http://localhost:3000` if both servers run on the same machine. On the same LAN, use the ZapRoll developer’s reachable LAN address and port `3000`. |
-| `ZAPROLL_FORMS_API_KEY` | Both servers’ private environment variables | The same test secret on both servers. Exchange it through a secure channel. Restart the local backend after editing its environment. |
 | Shared form URL | ZapRoll admin app under **Config → Pre-Reg → Pre-Registration Link** | Use one event-level URL shaped like `/forms/{eventId}?type=pre-registration`. The path parameter on the public page is the event UUID. |
 
-Check `GET /api/health` **from the machine running the forms server**. For this test, run the forms server alongside ZapRoll or on a machine that can reach it. A Vercel preview’s `localhost` refers to its own environment. Keep the integration key in server-side code and send it only to ZapRoll in `X-ZapRoll-Forms-Key`.
+Check `GET /api/health` **from the machine running the forms server**. For this test, run the forms server alongside ZapRoll or on a machine that can reach it. A Vercel preview’s `localhost` refers to its own environment. The Synergy backend reads event configuration and templates from ZapRoll; validated pre-registration submissions are saved by the Synergy backend to Supabase `public.event_participants` and do not call ZapRoll's submissions endpoint. Include required email and name questions in the mobile-managed template because those database columns are required. Synergy maps their answers into those columns without a hardcoded identity section or OTP. The backend assigns `source` from `EVENT_PARTICIPANT_SOURCE` (default `pre-reg`, observed in existing `event_participants` rows); it is not a participant question.
 
 The summit draft has four sets of conditional questions and one shared URL. Registration is closed and the privacy notice is placeholder copy. For a successful submission test, coordinate a **private test event** with the ZapRoll admin, configure its shared test URL, and open the event’s switch under **Config → Pre-Reg → Execution Rules**. Use that test event’s IDs. A draft supports manual pre-registration, so the admin can test without publishing the event. Use the summit draft for reviewing the actual questions and replace its notice with school-approved wording before opening it.
 
@@ -24,12 +23,11 @@ The single **Student** role covers all colleges and programs. Require `student_c
 
 ## Submit from the forms server
 
-Use:
+The browser submits to the Synergy backend (not directly to Supabase or ZapRoll):
 
 ```http
-POST /api/event-workspace/{eventId}/submissions/pre-registration
+POST {VITE_API_URL}/event-workspace/{eventId}/submissions/pre-registration
 Content-Type: application/json
-X-ZapRoll-Forms-Key: <server-side test secret>
 ```
 
 Validate the template’s required fields and allowed choices on the forms server, including conditional Other fields and the school’s approved handling of a privacy decline. Send the saved notice version from server configuration. Resolve session choices against the approved sessions for that event and day. Store UUID values under the `day_*_session_id` keys and omit unanswered optional fields. Session selections indicate attendance preferences.
@@ -58,12 +56,12 @@ Other referral values are `friends_classmates`, `faculty`, `student_organization
 
 | HTTP status | Forms behavior |
 | --- | --- |
-| `201` | Show confirmation. ZapRoll returns `data.registration_id` and `data.created: true`. |
-| `200` | Show an existing-registration confirmation using the returned registration ID. A retry reuses the original saved record. |
+| `201` | Show confirmation. Synergy returns the inserted `event_participants.id` as `data.registration_id`. |
+| `200` | Show an existing-registration confirmation. A retry for the same event, role, and email updates the existing participant record. |
 | `400` | Show validation feedback and let the participant correct their answers. |
 | `409` | Show the returned reason, such as a full role quota. |
 | `410` | Show “Pre-registration is closed.” This also applies to a form left open before the admin closed the switch. |
-| `401` or `503` | Show a temporary service error and check the server-to-server key and backend configuration. |
+| `401` or `503` | Show a temporary service/database error and check backend configuration, including the server-only Supabase service role key. |
 
 ## CCS Summit IDs
 

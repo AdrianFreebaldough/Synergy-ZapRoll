@@ -42,6 +42,7 @@ export interface EvalQuestion {
   likertScaleType?: string;
   /** For choice questions, whether to include an "Other" option */
   hasOther?: boolean;
+  visibility?: { fieldId: string; operator: 'equals' | 'notEquals' | 'contains'; value: string }[];
   /** Grid config (rows/cols) for legacy web-created surveys */
   config?: {
     min_label?: string;
@@ -69,10 +70,18 @@ export interface EvalPage {
  */
 export interface EvaluationTemplate {
   id: string;
-  event_id: string;
+  event_id?: string;
+  eventId?: string;
+  eventName?: string;
+  sessionId?: string;
+  sessionTitle?: string;
   title?: string;
-  questions: EvalPage[];
-  is_active: boolean;
+  description?: string;
+  pages: EvalPage[];
+  questions?: EvalPage[];
+  respondentRoles?: Array<string | { id?: string; value?: string; name?: string; label?: string }>;
+  is_active?: boolean;
+  open?: boolean;
   /** DB column: 'am-eval' | 'pm-eval' — identifies which session this template belongs to */
   session_type?: 'am-eval' | 'pm-eval';
   created_at?: string;

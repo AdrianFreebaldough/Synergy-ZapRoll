@@ -8,6 +8,8 @@ import InvalidLink from './pages/error/InvalidLink';
 import { verifyRouteToken } from './services/tokenService';
 import DynamicRegistrationForm from './components/forms/DynamicRegistrationForm';
 import PublicFormPage from './pages/PublicFormPage';
+import EventFormRoute from './pages/EventFormRoute';
+import PublicAttendancePage from './pages/PublicAttendancePage';
 
 /**
  * Thin route adapter: token subtype supplies category and mode to the shared config renderer.
@@ -84,7 +86,8 @@ function App() {
         <Routes>
           <Route path="/" element={<Navigate to="/invalid-link" replace />} />
 
-          <Route path="/forms/:eventId" element={<PublicFormPage />} />
+          <Route path="/forms/:eventId" element={<EventFormRoute />} />
+          <Route path="/forms/:eventId/attendance/:sessionId" element={<PublicAttendancePage />} />
           <Route path="/forms/:eventId/:checkinMode" element={<PublicFormPage />} />
           
           {/* Dynamic Protected Registration */}
