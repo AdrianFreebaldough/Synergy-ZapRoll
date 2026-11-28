@@ -1,50 +1,64 @@
 import { Request, Response } from 'express';
 import { supabase } from '../supabase/client.js';
 import { sendRegistrationEmail, sendAttendanceEmail } from '../utils/mailer.js';
+import { resolveRegistrationConfig, validateConfiguredFields } from './registrationConfigController.js';
 
 export const registerEntry = async (req: Request, res: Response) => {
   const { category } = req.params;
   const { full_name, email, name, quotaId, ...otherData } = req.body;
-
-  // Secure time-lock for 3rd Year Students (Enforce until May 19, 2026, 10:00 AM GMT+8)
-  if (category === 'student' && otherData.yearLevel === '3rd Year') {
-    const openTime = new Date('2026-05-19T10:00:00+08:00');
-    if (new Date() < openTime) {
-      return res.status(403).json({
-        error: 'Registration Not Open',
-        message: 'Registration for 3rd Year students is locked until May 19, 2026, at 10:00 AM.'
-      });
-    }
-  }
+  let effectiveQuotaId = quotaId;
+  let configuredEventRef: string | undefined;
+  let configuredSessionRef: string | undefined;
+  let behavior: { walkInCheckIn?: boolean; roleMerging?: boolean } = {};
 
   try {
+    const configId = req.body.registrationConfigId;
+    if (configId) {
+      const { config, unmapped } = await resolveRegistrationConfig({ configId: String(configId) });
+      if (unmapped) return res.status(503).json({ error: 'Registration config storage is not mapped' });
+      if (!config || config.status !== 'active') return res.status(404).json({ error: 'Registration configuration is unavailable' });
+      if (config.context.category && config.context.category !== category) return res.status(400).json({ error: 'Configuration category does not match this registration route' });
+      configuredEventRef = config.context.eventRef;
+      configuredSessionRef = config.context.sessionRef;
+      behavior = config.behavior || {};
+      effectiveQuotaId = config.capacity?.countsTowardQuota === false
+        ? undefined
+        : (config.capacity?.countsTowardQuota ? config.capacity.quotaOrSessionRef || quotaId : quotaId);
+      const requestedMode = req.body.isWalkIn ? 'walk-in' : 'pre-registration';
+      if (!config.modes.includes(requestedMode)) return res.status(403).json({ error: 'This registration mode is not enabled' });
+      const fieldErrors = validateConfiguredFields(config, req.body);
+      if (Object.keys(fieldErrors).length) return res.status(422).json({ error: 'Registration details need attention', fields: fieldErrors });
+    }
     // 0. Auto-Fetch the latest Event ID (Production Plan)
-    const { data: latestEvent, error: eventError } = await supabase
-      .from('events')
-      .select('id')
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .single();
-
-    if (eventError || !latestEvent) {
-      return res.status(400).json({
-        error: 'No Active Event',
-        message: 'Registration is currently closed because no active event was found in the system.'
-      });
+    let fallbackEventId = configuredEventRef;
+    if (!fallbackEventId) {
+      const { data: latestEvent, error: eventError } = await supabase
+        .from('events')
+        .select('id')
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .single();
+      if (eventError || !latestEvent) {
+        return res.status(400).json({
+          error: 'No Active Event',
+          message: 'Registration is currently closed because no active event was found in the system.'
+        });
+      }
+      fallbackEventId = latestEvent.id;
     }
 
     // 0.1 Quota/Capacity Check (Real-Time Validation)
-    let targetEventId = latestEvent.id;
+    let targetEventId = fallbackEventId;
     const is3rdYear = category === 'student' && otherData.yearLevel === '3rd Year';
     const selectedRole = otherData.studentRole || (is3rdYear && !req.body.isWalkIn ? 'Poster Attendee' : null);
     const shouldIgnoreQuota = selectedRole === 'Poster Presenter' || selectedRole === 'Poster Attendee';
 
-    if (quotaId) {
+    if (effectiveQuotaId) {
       // Fetch the specific quota record (Use maybeSingle to avoid coercion errors)
       const { data: quota, error: quotaError } = await supabase
         .from('event_quotas')
         .select('*')
-        .eq('id', quotaId)
+        .eq('id', effectiveQuotaId)
         .maybeSingle();
 
       if (quotaError || !quota) {
@@ -60,13 +74,13 @@ export const registerEntry = async (req: Request, res: Response) => {
 
         const detailedError = quotaError
           ? `Invalid Quota: ${quotaError.message}`
-          : `Invalid Quota: The ID "${quotaId}" was not found in the database.`;
+          : `Invalid Quota: The ID "${effectiveQuotaId}" was not found in the database.`;
 
         return res.status(400).json({
           error: detailedError,
           message: detailedError,
           available_quotas: availableList,
-          debug: { quotaId, quotaError }
+          debug: { quotaId: effectiveQuotaId, quotaError }
         });
       }
 
@@ -81,14 +95,14 @@ export const registerEntry = async (req: Request, res: Response) => {
       }
 
       // Important: Use the event_id linked to the quota
-      targetEventId = quota.event_id || latestEvent.id;
+      targetEventId = quota.event_id || fallbackEventId;
 
       // Count existing registrations for this quota to prevent overbooking
       // BUSINESS RULE: 'Poster Presenter' role does not count towards the quota limit
       const { count, error: countError } = await supabase
         .from('registrations')
         .select('*', { count: 'exact', head: true })
-        .eq('quota_id', quotaId)
+        .eq('quota_id', effectiveQuotaId)
         .eq('status', 'registered')
         .or(`metadata->>studentRole.neq."Poster Presenter",metadata->>studentRole.is.null`);
 
@@ -105,7 +119,8 @@ export const registerEntry = async (req: Request, res: Response) => {
 
     // Pre-lookup open session for walk-ins to avoid server timezone issues
     let activeSession: any = null;
-    if (req.body.isWalkIn) {
+    const shouldCheckIn = !!req.body.isWalkIn && behavior.walkInCheckIn !== false;
+    if (shouldCheckIn) {
       const { data: sessions, error: sessionLookupError } = await supabase
         .from('sessions')
         .select('*')
@@ -116,14 +131,16 @@ export const registerEntry = async (req: Request, res: Response) => {
       if (sessionLookupError) throw new Error(`Session Lookup Failed: ${sessionLookupError.message}`);
 
       // Find the specific Walk-in session for this category
-      activeSession = sessions?.find(s => {
+      activeSession = configuredSessionRef
+        ? sessions?.find(s => s.id === configuredSessionRef)
+        : sessions?.find(s => {
         const combined = ((s.name || '') + ' ' + (s.session_type || '')).toLowerCase();
         const isWalkIn = combined.includes('walk');
         const matchesCategory = combined.includes(category.toLowerCase());
         const isGenericWalkIn = isWalkIn && !combined.includes('student') && !combined.includes('employee') && !combined.includes('guest');
         
         return isWalkIn && (matchesCategory || isGenericWalkIn);
-      });
+        });
 
       if (!activeSession) {
         return res.status(403).json({
@@ -135,7 +152,14 @@ export const registerEntry = async (req: Request, res: Response) => {
     }
 
     // 1. Resolve primary fields (Check all possible name fields)
-    const finalName = full_name || name || otherData.representativeName;
+    const finalName = full_name || name || otherData.representativeName ||
+      [otherData.firstName, otherData.middleName, otherData.lastName].filter(Boolean).join(' ');
+    if (!finalName || !String(finalName).trim()) {
+      return res.status(422).json({ error: 'Registration details need attention', fields: { name: 'Full name is required' } });
+    }
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email))) {
+      return res.status(422).json({ error: 'Registration details need attention', fields: { email: 'Enter a valid email address' } });
+    }
 
     // 2. Extract external_id (e.g. Student ID)
     const externalId = otherData.studentId || null;
@@ -169,7 +193,7 @@ export const registerEntry = async (req: Request, res: Response) => {
         const prevMeta = existingReg.metadata as any || {};
 
         // If they are registering via walk-in, and they were originally pre-registered:
-        if (req.body.isWalkIn && (existingReg.reg_type === 'pre-reg' || prevMeta.reg_type === 'pre-reg')) {
+        if (behavior.roleMerging !== false && req.body.isWalkIn && (existingReg.reg_type === 'pre-reg' || prevMeta.reg_type === 'pre-reg')) {
           isEdit = true;
           req.body.isEdit = true;
           isPreRegWalkIn = true;
@@ -247,7 +271,7 @@ export const registerEntry = async (req: Request, res: Response) => {
     if (is3rdYear && !req.body.isWalkIn) {
       // For 3rd-year pre-registrations, discard any 4th-year participant/presenter roles
       finalRoles = ['Poster Attendee'];
-    } else if (previousRoles.length > 0) {
+    } else if (behavior.roleMerging !== false && previousRoles.length > 0) {
       const hadPosterPresenterFirst = previousRoles.includes('Poster Presenter');
       const hadPosterAttendeeFirst = previousRoles.includes('Poster Attendee');
       const isNewColloquiumRole = currentRole === 'Colloquium Participant' || currentRole === 'Colloquium Presenter';
@@ -267,6 +291,9 @@ export const registerEntry = async (req: Request, res: Response) => {
     } else {
       finalRoles = currentRole ? [currentRole] : [];
     }
+    if (behavior.roleMerging === false && previousRoles.length > 0) {
+      finalRoles = previousRoles;
+    }
 
     // 3. Bundle metadata
     const isPmSession = activeSession && ((activeSession.session_type || '') + ' ' + (activeSession.name || '')).toLowerCase().includes('pm');
@@ -276,8 +303,11 @@ export const registerEntry = async (req: Request, res: Response) => {
       walkin_timestamp: new Date().toISOString()
     } : {};
 
+    const metadataFields = { ...otherData };
+    delete metadataFields.registrationConfigId;
+    delete metadataFields.registrationSessionRef;
     const metadata = {
-      ...otherData,
+      ...metadataFields,
       studentRole: finalRoles, // Structurally consistent JSON array
       registered_category: category,
       registration_source: req.body.isWalkIn ? 'on_site' : 'web_portal',
@@ -286,7 +316,7 @@ export const registerEntry = async (req: Request, res: Response) => {
     };
 
     // 4. Insert or Update (Upsert) into the unified registrations table (Allows editing registration details)
-    let finalQuotaId = shouldIgnoreQuota ? null : (quotaId || null);
+    let finalQuotaId = shouldIgnoreQuota ? null : (effectiveQuotaId || null);
 
     // Preserve original quota_id on edit if they have a Colloquium role (Participant or Presenter)
     if (isEdit && existingReg && existingReg.quota_id) {
@@ -347,7 +377,7 @@ export const registerEntry = async (req: Request, res: Response) => {
     console.log('---------------------------');
 
     // 5. Automatic Attendance for Walk-ins (Mandatory for walk-in registrations)
-    if (req.body.isWalkIn && activeSession) {
+    if (shouldCheckIn && activeSession) {
       const now = new Date();
       const typeLower = ((activeSession.session_type || '') + ' ' + (activeSession.name || '')).toLowerCase();
       const sessionTypeField =
@@ -410,11 +440,12 @@ export const registerEntry = async (req: Request, res: Response) => {
     }
 
     return res.status(201).json({
-      message: req.body.isWalkIn
+      message: shouldCheckIn
         ? `${category} walk-in registered and checked-in successfully`
         : `${category} registered successfully`,
       data: registration,
-      isWalkIn: !!req.body.isWalkIn
+      isWalkIn: !!req.body.isWalkIn,
+      checkedIn: shouldCheckIn && !!activeSession
     });
 
   } catch (error: any) {
