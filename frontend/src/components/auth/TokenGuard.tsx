@@ -4,7 +4,7 @@ import { verifyRouteToken } from '../../services/tokenService';
 
 interface TokenGuardProps {
   children: React.ReactElement;
-  requiredType: 'REGISTRATION' | 'ATTENDANCE' | 'SURVEY';
+  requiredType: 'REGISTRATION' | 'SURVEY';
   requiredSubType: string;
 }
 

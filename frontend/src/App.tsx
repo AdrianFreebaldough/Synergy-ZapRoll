@@ -1,46 +1,39 @@
 import React, { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, useParams } from 'react-router-dom';
 import MainLayout from './layouts/MainLayout';
-import StudentRegistration from './pages/StudentRegistration';
-import WalkInRegistration from './pages/WalkInRegistration';
-import EmployeeRegistration from './pages/EmployeeRegistration';
-import EmployeeWalkIn from './pages/EmployeeWalkIn';
-import GuestRegistration from './pages/GuestRegistration';
-import GuestWalkIn from './pages/GuestWalkIn';
-import ParticipantRegistration from './pages/ParticipantRegistration';
-import AttendanceEntry from './pages/attendance/AttendanceEntry';
 import SurveyPage from './pages/SurveyPage';
 import EvaluationPage from './pages/EvaluationPage';
 import NotFound from './pages/NotFound';
 import InvalidLink from './pages/error/InvalidLink';
 import { verifyRouteToken } from './services/tokenService';
+import DynamicRegistrationForm from './components/forms/DynamicRegistrationForm';
+import PublicFormPage from './pages/PublicFormPage';
 
 /**
- * Traffic controller for Registration pages
+ * Thin route adapter: token subtype supplies category and mode to the shared config renderer.
  */
 export const RegistrationRouter: React.FC<{ subType?: string }> = ({ subType }) => {
-  switch (subType) {
-    case 'STUDENT': return <StudentRegistration />;
-    case 'STUDENT_WALK_IN': return <WalkInRegistration />;
-    case 'EMPLOYEE': return <EmployeeRegistration />;
-    case 'EMPLOYEE_WALK_IN': return <EmployeeWalkIn />;
-    case 'GUEST': return <GuestRegistration />;
-    case 'GUEST_WALK_IN': return <GuestWalkIn />;
-    case 'PARTICIPANT': return <ParticipantRegistration />;
-    default: return <Navigate to="/invalid-link" replace />;
-  }
-};
+  const { token } = useParams<{ token: string }>();
+  const route = (() => {
+    switch (subType) {
+      case 'STUDENT': return { category: 'student', walkIn: false };
+      case 'STUDENT_WALK_IN': return { category: 'student', walkIn: true };
+      case 'EMPLOYEE': return { category: 'employee', walkIn: false };
+      case 'EMPLOYEE_WALK_IN': return { category: 'employee', walkIn: true };
+      case 'GUEST': return { category: 'guest', walkIn: false };
+      case 'GUEST_WALK_IN': return { category: 'guest', walkIn: true };
+      case 'PARTICIPANT': return { category: 'participant', walkIn: false };
+      default: return null;
+    }
+  })();
 
-/**
- * Traffic controller for Attendance pages
- */
-export const AttendanceRouter: React.FC<{ subType?: string }> = ({ subType }) => {
-  return <AttendanceEntry subType={subType} />;
+  if (!route) return <Navigate to="/invalid-link" replace />;
+  return <DynamicRegistrationForm key={`${token}:${route.category}:${route.walkIn}`} category={route.category} title={`${route.category} registration`} isWalkIn={route.walkIn} accessToken={token} />;
 };
 
 interface TokenGuardProps {
   children: React.ReactElement;
-  requiredType: 'REGISTRATION' | 'ATTENDANCE' | 'SURVEY';
+  requiredType: 'REGISTRATION' | 'SURVEY';
 }
 
 const TokenGuard: React.FC<TokenGuardProps> = ({ children, requiredType }) => {
@@ -90,18 +83,14 @@ function App() {
       <MainLayout>
         <Routes>
           <Route path="/" element={<Navigate to="/invalid-link" replace />} />
+
+          <Route path="/forms/:eventId" element={<PublicFormPage />} />
+          <Route path="/forms/:eventId/:checkinMode" element={<PublicFormPage />} />
           
           {/* Dynamic Protected Registration */}
           <Route path="/register/:token" element={
             <TokenGuard requiredType="REGISTRATION">
               <RegistrationRouter />
-            </TokenGuard>
-          } />
-
-          {/* Dynamic Protected Attendance */}
-          <Route path="/attendance/:token" element={
-            <TokenGuard requiredType="ATTENDANCE">
-              <AttendanceRouter />
             </TokenGuard>
           } />
 
