@@ -144,6 +144,15 @@ const sendMailWithRotation = async (options: {
   throw new Error(`All configured SMTP accounts failed to send the email. Last error: ${lastError?.message || lastError}`);
 };
 
+/** Sends a short-lived ownership code through the existing rotating SMTP pool. */
+export const sendEmailVerificationCode = async (email: string, code: string) => {
+  await sendMailWithRotation({
+    to: email,
+    subject: 'Your CCS Summit registration verification code',
+    html: `<div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px"><h2>Verify your email</h2><p>Use this code to verify the email address for your registration:</p><p style="font-size:32px;font-weight:bold;letter-spacing:8px">${code}</p><p>This code expires in 10 minutes. If you did not request it, you can ignore this email.</p></div>`,
+  });
+};
+
 /**
  * Sends a registration success email
  */

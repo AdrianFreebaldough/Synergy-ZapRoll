@@ -4,6 +4,7 @@ node_modules/
 # local env files
 .env
 .env.example
+!backend/.env.example
 
 # compiled build outputs
 dist/

@@ -12,8 +12,6 @@ const tokenMap = {
   'Student Registration': generateSecureToken(),
   'Employee Registration': generateSecureToken(),
   'Guest Registration': generateSecureToken(),
-  'Student Attendance': generateSecureToken(),
-  'Employee Attendance': generateSecureToken(),
   'General Survey': generateSecureToken(),
 };
 
