@@ -1,20 +1,20 @@
 import { Router } from 'express';
-import { getEvaluationTemplate, verifyAttendance, submitEvaluationResponse } from '../controllers/evaluationController.js';
+import { getEventEvaluationTemplate, verifyEventEvaluationEligibility, submitEventEvaluationResponse, legacyEvaluationUnavailable } from '../controllers/evaluationWorkspaceController.js';
 
 const router = Router();
 
 /**
  * Evaluation Routes (Smart Lookup)
  */
-router.get('/evaluation/template', getEvaluationTemplate);
-router.post('/evaluation/verify', verifyAttendance);
-router.post('/evaluation/submit', submitEvaluationResponse);
+router.get('/evaluation/template', legacyEvaluationUnavailable);
+router.post('/evaluation/verify', legacyEvaluationUnavailable);
+router.post('/evaluation/submit', legacyEvaluationUnavailable);
 
 /**
  * Legacy/Direct Routes (Keep for compatibility)
  */
-router.get('/:eventId/evaluation-template', getEvaluationTemplate);
-router.post('/:eventId/verify-attendance', verifyAttendance);
-router.post('/:eventId/evaluation-response', submitEvaluationResponse);
+router.get('/:eventId/evaluation-template', getEventEvaluationTemplate);
+router.post('/:eventId/verify-attendance', verifyEventEvaluationEligibility);
+router.post('/:eventId/evaluation-response', submitEventEvaluationResponse);
 
 export default router;

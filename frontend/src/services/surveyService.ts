@@ -2,51 +2,43 @@ import axios from 'axios';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5002/api';
 
-/**
- * Fetches the active evaluation template for the given session.
- * Endpoint: GET /api/events/evaluation/template?session=am|pm
- * 
- * @param session 'am' | 'pm' — determines which template row to load
- */
-export const fetchEvaluationTemplate = async (session?: string) => {
-  const params = session ? `?session=${session}` : '';
-  const response = await axios.get(`${API_URL}/events/evaluation/template${params}`);
+export const fetchEvaluationTemplate = async (eventId: string, options: { sessionId?: string; session?: string } = {}) => {
+  const response = await axios.get(`${API_URL}/events/${encodeURIComponent(eventId)}/evaluation-template`, { params: options });
+  return response.data?.data ?? response.data;
+};
+
+/** Used only to exchange legacy token links for the new event-scoped URL. */
+export const fetchLegacyEvaluationTemplate = async (session: 'am' | 'pm') => {
+  const response = await axios.get(`${API_URL}/events/evaluation/template`, { params: { session } });
   return response.data;
 };
 
-/**
- * Verifies student attendance for a specific event session.
- * Endpoint: POST /api/events/evaluation/verify
- */
-export const verifyStudentAttendance = async (eventId: string, studentId: string, forcedSession?: string, role?: string) => {
-  const response = await axios.post(`${API_URL}/events/evaluation/verify`, {
-    eventId, // Sent in body now
-    student_id: studentId,
-    forced_session: forcedSession,
-    role
-  });
+export const verifyStudentAttendance = async (eventId: string, identity: {
+  studentId: string;
+  role: string;
+  templateId: string;
+  sessionId?: string;
+  session?: string;
+}) => {
+  const response = await axios.post(`${API_URL}/events/${encodeURIComponent(eventId)}/verify-attendance`, {
+    eventId,
+    template_id: identity.templateId,
+    session_id: identity.sessionId,
+    session: identity.session,
+    student_id: identity.studentId,
+    role: identity.role,
+  }, { withCredentials: true });
   return response.data;
 };
 
-/**
- * Submits evaluation responses for a specific event.
- * Endpoint: POST /api/events/evaluation/submit
- */
-export const submitEvaluationResponse = async (
-  eventId: string,
-  templateId: string,
-  registrationId: string,
-  responses: Record<string, any>,
-  session: string,
-  role?: string
-) => {
-  const response = await axios.post(`${API_URL}/events/evaluation/submit`, {
-    eventId, // Sent in body now
-    template_id: templateId,
-    registration_id: registrationId,
-    responses,
-    session,
-    role,
-  });
-  return response.data;
+export const submitEvaluationResponse = async (eventId: string, payload: {
+  template_id: string;
+  registration_id: string;
+  session_id?: string;
+  session?: string;
+  role: string;
+  responses: Record<string, any>;
+}) => {
+  const response = await axios.post(`${API_URL}/events/${encodeURIComponent(eventId)}/evaluation-response`, payload, { withCredentials: true });
+  return { status: response.status, body: response.data };
 };

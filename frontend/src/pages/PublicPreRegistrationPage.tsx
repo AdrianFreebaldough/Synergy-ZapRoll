@@ -6,9 +6,7 @@ import RegistrationQuestionRenderer from '../components/forms/RegistrationQuesti
 import {
   fetchEventPreRegistrationConfig,
   fetchRolePreRegistrationForm,
-  requestRegistrationEmailCode,
   submitEventPreRegistration,
-  verifyRegistrationEmailCode,
 } from '../services/eventWorkspaceService';
 import {
   EventWorkspaceConfigResponse,
@@ -58,16 +56,10 @@ const PublicPreRegistrationPage: React.FC = () => {
   const [status, setStatus] = useState<PageStatus>('loading');
   const [eventConfig, setEventConfig] = useState<EventWorkspaceConfigResponse['data'] | null>(null);
   const [selectedRoleId, setSelectedRoleId] = useState('');
+  const [selectedCategoryValue, setSelectedCategoryValue] = useState('');
   const [roleForm, setRoleForm] = useState<EventWorkspaceRoleFormResponse['data'] | null>(null);
   const [roleFormLoading, setRoleFormLoading] = useState(false);
   const [roleError, setRoleError] = useState('');
-  const [fullName, setFullName] = useState('');
-  const [email, setEmail] = useState('');
-  const [verifiedEmail, setVerifiedEmail] = useState('');
-  const [verificationCode, setVerificationCode] = useState('');
-  const [verificationSent, setVerificationSent] = useState(false);
-  const [verificationBusy, setVerificationBusy] = useState(false);
-  const [verificationMessage, setVerificationMessage] = useState('');
   const [submissionBusy, setSubmissionBusy] = useState(false);
   const [submissionResult, setSubmissionResult] = useState<{ registrationId?: string; existing: boolean } | null>(null);
   const [submissionError, setSubmissionError] = useState('');
@@ -80,6 +72,7 @@ const PublicPreRegistrationPage: React.FC = () => {
     setStatus('loading');
     setEventConfig(null);
     setSelectedRoleId('');
+    setSelectedCategoryValue('');
     setRoleForm(null);
     reset({});
     if (searchParams.get('type') !== 'pre-registration') {
@@ -97,14 +90,7 @@ const PublicPreRegistrationPage: React.FC = () => {
         setStatus('closed');
         return;
       }
-      const studentRole = (response.data.roles || []).find(role => String(role.name || '').trim().toLowerCase() === 'student');
-      if (!studentRole?.id) {
-        setSubmissionError('This event does not have an available Student registration role.');
-        setStatus('unavailable');
-        return;
-      }
       setEventConfig(response.data);
-      setSelectedRoleId(studentRole.id);
       setStatus('ready');
     }).catch(error => {
       if (!active) return;
@@ -117,6 +103,13 @@ const PublicPreRegistrationPage: React.FC = () => {
     return () => { active = false; };
   }, [eventId, searchParams, reset]);
 
+  const participantCategories = useMemo(() => {
+    const configured = eventConfig?.participantCategories;
+    if (Array.isArray(configured) && configured.length) return configured;
+    return (eventConfig?.roles || []).map(role => ({ value: role.name, label: role.name, roleId: role.id, hasOther: String(role.name).trim().toLowerCase() === 'other' }));
+  }, [eventConfig]);
+  const selectedCategory = participantCategories.find(category => category.value === selectedCategoryValue);
+
   useEffect(() => {
     let active = true;
     if (!selectedRoleId) {
@@ -125,6 +118,18 @@ const PublicPreRegistrationPage: React.FC = () => {
       return () => { active = false; };
     }
     setRoleForm(null);
+    if (eventConfig?.form) {
+      const form = eventConfig.form as any;
+      if (form.eventId && form.eventId !== eventId) {
+        setRoleError('The registration form does not match this event.');
+      } else if (!Array.isArray(form.pages)) {
+        setRoleError('The event configuration contains an unsupported registration form.');
+      } else {
+        setRoleForm({ ...form, eventId: form.eventId || eventId, roleId: form.roleId || selectedRoleId });
+      }
+      setRoleFormLoading(false);
+      return () => { active = false; };
+    }
     setRoleFormLoading(true);
     setRoleError('');
     fetchRolePreRegistrationForm(selectedRoleId).then(response => {
@@ -141,7 +146,7 @@ const PublicPreRegistrationPage: React.FC = () => {
       else setRoleError(error.response?.data?.message || 'Unable to load this participant category form.');
     }).finally(() => { if (active) setRoleFormLoading(false); });
     return () => { active = false; };
-  }, [eventId, selectedRoleId]);
+  }, [eventId, selectedRoleId, eventConfig]);
 
   const selectedRole = useMemo(
     () => eventConfig?.roles.find((role: EventWorkspaceRole) => role.id === selectedRoleId) || null,
@@ -155,89 +160,58 @@ const PublicPreRegistrationPage: React.FC = () => {
     () => getRequiredIds(roleForm?.requiredFields, selectedRole?.required_fields),
     [roleForm, selectedRole],
   );
-  const isStudent = selectedRole?.name.trim().toLowerCase() === 'student';
-  const isOtherRole = selectedRole?.name.trim().toLowerCase() === 'other';
-  const hasStudentCollegeQuestion = questions.some(question => question.id === 'student_college') || requiredIds.has('student_college');
+  const isOtherRole = selectedCategory ? Boolean(selectedCategory.hasOther) : selectedRole?.name.trim().toLowerCase() === 'other';
   const hasPrivacyQuestion = questions.some(question => question.id === 'privacy_acknowledgment');
-  const standaloneRequiredIds = useMemo(() => [...requiredIds].filter(id => !questions.some(question => question.id === id) && !['full_name', 'email', 'role_id'].includes(id)), [requiredIds, questions]);
-
-  const handleEmailChange = (nextEmail: string) => {
-    setEmail(nextEmail);
-    if (nextEmail.trim().toLowerCase() !== verifiedEmail.trim().toLowerCase()) {
-      setVerifiedEmail('');
-      setVerificationCode('');
-      setVerificationSent(false);
-      setVerificationMessage('');
-    }
-  };
-
-  const sendVerificationCode = async () => {
-    setVerificationBusy(true);
-    setVerificationMessage('');
-    try {
-      const result = await requestRegistrationEmailCode(eventId, email.trim());
-      setVerificationSent(true);
-      setVerificationMessage(result.message || 'Verification code sent. Check your email.');
-    } catch (error: any) {
-      if (error.response?.status === 410) setStatus('closed');
-      setVerificationMessage(error.response?.data?.message || 'Unable to send a verification code.');
-    } finally {
-      setVerificationBusy(false);
-    }
-  };
-
-  const confirmVerificationCode = async () => {
-    setVerificationBusy(true);
-    setVerificationMessage('');
-    try {
-      const result = await verifyRegistrationEmailCode(eventId, verificationCode.trim());
-      setVerifiedEmail(result.email);
-      setVerificationMessage('Email verified.');
-    } catch (error: any) {
-      setVerificationMessage(error.response?.data?.message || 'Unable to verify that code.');
-    } finally {
-      setVerificationBusy(false);
-    }
-  };
-
-  const questionRequired = (question: EventWorkspaceQuestion) => Boolean(question.required || requiredIds.has(question.id) || (isStudent && question.id === 'student_college') || (isOtherRole && question.id === 'participant_category_other'));
+  const standaloneRequiredIds = useMemo(() => [...requiredIds].filter(id => !questions.some(question => question.id === id) && !['full_name', 'email', 'role_id', 'participant_category', 'participant_category_other'].includes(id) && !/^day_\d+_session_id$/.test(id)), [requiredIds, questions]);
+  const sessionChoices = eventConfig?.sessionChoices || [];
+  const sessionDays = [...new Set([1, 2, ...sessionChoices.map(choice => Number(choice.day)).filter(day => Number.isFinite(day))])].sort((a, b) => a - b);
+  const questionRequired = (question: EventWorkspaceQuestion) => Boolean(question.required || requiredIds.has(question.id));
   const submit = async (answersData: AnswerValues) => {
     setSubmissionError('');
     setSubmissionFields({});
-    if (!fullName.trim()) { setSubmissionFields({ full_name: 'Full name is required.' }); return; }
-    if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) { setSubmissionFields({ email: 'Enter a valid email address.' }); return; }
-    if (verifiedEmail.toLowerCase() !== email.trim().toLowerCase()) { setSubmissionError('Verify ownership of this email address before submitting.'); return; }
-    if (!selectedRole || !roleForm) { setSubmissionError('The Student registration form is still loading. Please wait and try again.'); return; }
-    if (isStudent && !hasStudentCollegeQuestion) { setSubmissionError('The Student form is missing the required student_college question.'); return; }
-    if (!hasPrivacyQuestion) { setSubmissionError('The form is missing the required privacy acknowledgment question.'); return; }
+    const fullName = String(answersData.full_name || '').trim();
+    const email = String(answersData.email || '').trim().toLowerCase();
+    if (!selectedRole || !selectedCategory || !roleForm) { setSubmissionError('Select a participant category and wait for its form to load.'); return; }
     setSubmissionBusy(true);
     try {
       const metadata: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(answersData)) {
-        if (isEmpty(value)) continue;
+        if (['full_name', 'email', 'role_id'].includes(key) || isEmpty(value)) continue;
         metadata[key] = /^(student_number|.*(?:contact|phone|mobile|telephone).*)$/i.test(key) ? String(value) : value;
+      }
+      metadata.participant_category = selectedCategory.value;
+      if (sessionChoices.length) {
+        for (const day of [1, 2]) if (isEmpty(metadata[`day_${day}_session_id`])) {
+          setSubmissionFields({ [`day_${day}_session_id`]: `Select a session for Day ${day}.` });
+          setSubmissionBusy(false); return;
+        }
+        for (const day of sessionDays) {
+          const key = `day_${day}_session_id`;
+          if (!isEmpty(metadata[key]) && !sessionChoices.some(choice => Number(choice.day) === day && String(choice.id ?? choice.session_id ?? choice.value) === String(metadata[key]))) {
+            setSubmissionFields({ [key]: `Choose a valid Day ${day} session.` }); setSubmissionBusy(false); return;
+          }
+        }
       }
       const privacyQuestion = questions.find(question => question.id === 'privacy_acknowledgment');
       const consent = canonicalConsent(privacyQuestion, metadata.privacy_acknowledgment);
       if (consent) metadata.privacy_acknowledgment = consent;
-      if (normalizedChoice(metadata.privacy_acknowledgment) !== 'agree') {
+      if (hasPrivacyQuestion && normalizedChoice(metadata.privacy_acknowledgment) !== 'agree') {
         setSubmissionError('You must agree to the privacy notice to complete registration.');
         setSubmissionBusy(false);
         return;
       }
       for (const [key, value] of Object.entries(metadata)) {
-        if (/^day_.*_session_id$/i.test(key) && (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value))) {
+        if (/^day_.*_session_id$/i.test(key) && (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value))) {
           setSubmissionFields({ [key]: 'Choose a valid session.' });
           setSubmissionBusy(false);
           return;
         }
       }
-      if (isOtherRole && !isEmpty(metadata.participant_category_other)) {
+      if (isOtherRole) {
+        if (isEmpty(metadata.participant_category_other)) { setSubmissionFields({ participant_category_other: 'Please describe your participant category.' }); setSubmissionBusy(false); return; }
         metadata.participant_category_other = String(metadata.participant_category_other).trim();
-      } else {
-        delete metadata.participant_category_other;
-      }
-      const payload: PreRegistrationPayload = { full_name: fullName.trim(), role_id: selectedRole.id, metadata };
+      } else delete metadata.participant_category_other;
+      const payload: PreRegistrationPayload = { ...(fullName ? { full_name: fullName } : {}), ...(email ? { email } : {}), role_id: selectedRole.id, metadata };
       const response = await submitEventPreRegistration(eventId, payload);
       setSubmissionResult({ registrationId: response.body?.data?.registration_id, existing: response.status === 200 || response.body?.data?.created === false });
     } catch (error: any) {
@@ -262,49 +236,48 @@ const PublicPreRegistrationPage: React.FC = () => {
 
   return <main className="max-w-3xl mx-auto glass-card p-5 md:p-8">
     <h1 className="text-2xl font-bold text-white">{eventConfig?.event.name || 'Event pre-registration'}</h1>
-    <p className="mt-1 text-sm text-app-text-secondary">Complete your details and answer the registration questions.</p>
     {submissionError && <div role="alert" className="mt-5 rounded-lg border border-app-danger/30 bg-app-danger/10 p-3 text-sm text-app-danger">{submissionError}</div>}
     <FormProvider {...methods}>
       <form className="mt-6 space-y-6" onSubmit={handleSubmit(submit)} noValidate>
-        <div className="space-y-4 rounded-xl border border-white/10 p-4">
-          <h2 className="font-semibold text-white">Participant information</h2>
-          <div>
-            <label htmlFor="full_name" className="mb-1 block text-sm text-app-text-secondary">Full name *</label>
-            <input id="full_name" autoComplete="name" required value={fullName} onChange={event => { setFullName(event.target.value); setSubmissionFields(previous => ({ ...previous, full_name: '' })); }} className="w-full glass-input px-3.5 py-2.5 text-sm" />
-            {submissionFields.full_name && <p role="alert" className="mt-1 text-xs text-app-danger">{submissionFields.full_name}</p>}
-          </div>
-          <div>
-            <label htmlFor="email" className="mb-1 block text-sm text-app-text-secondary">Email address *</label>
-            <input id="email" type="email" autoComplete="email" required value={email} onChange={event => handleEmailChange(event.target.value)} className="w-full glass-input px-3.5 py-2.5 text-sm" />
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <button type="button" onClick={sendVerificationCode} disabled={verificationBusy || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || verifiedEmail.toLowerCase() === email.trim().toLowerCase()} className="rounded-lg border border-white/15 px-3 py-2 text-sm text-white disabled:opacity-40">
-                {verificationSent ? 'Resend code' : 'Send verification code'}
-              </button>
-              {verificationSent && <><input aria-label="Email verification code" inputMode="numeric" autoComplete="one-time-code" value={verificationCode} onChange={event => setVerificationCode(event.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="6-digit code" className="glass-input px-3 py-2 text-sm" /><button type="button" onClick={confirmVerificationCode} disabled={verificationBusy || verificationCode.length !== 6} className="rounded-lg border border-white/15 px-3 py-2 text-sm text-white disabled:opacity-40">Verify email</button></>}
-            </div>
-            {verificationMessage && <p role="status" className={`mt-2 text-xs ${verifiedEmail ? 'text-emerald-400' : 'text-app-text-secondary'}`}>{verificationMessage}</p>}
-            {submissionFields.email && <p role="alert" className="mt-1 text-xs text-app-danger">{submissionFields.email}</p>}
-          </div>
-        </div>
+        <label className="block space-y-2 text-sm font-semibold text-white">Participant category *
+          <select value={selectedCategoryValue} onChange={event => {
+            const category = participantCategories.find(item => item.value === event.target.value);
+            const currentAnswers = methods.getValues();
+            setSelectedCategoryValue(event.target.value);
+            setSelectedRoleId(category?.roleId || '');
+            reset({ full_name: currentAnswers.full_name, email: currentAnswers.email });
+            setSubmissionFields({});
+          }} required className="w-full glass-input px-3.5 py-2.5 text-sm">
+            <option value="">Select a participant category</option>
+            {participantCategories.map((category, index) => <option key={`${category.roleId}-${category.value}-${index}`} value={category.value}>{category.label || category.value}</option>)}
+          </select>
+        </label>
 
         {roleFormLoading && <p role="status" className="text-sm text-app-text-secondary">Loading category questions…</p>}
         {roleError && <p role="alert" className="text-sm text-app-danger">{roleError}</p>}
         {roleForm && <div className="space-y-6">
+          {sessionChoices.length > 0 && <section className="space-y-4 rounded-xl border border-white/10 p-4"><h2 className="font-semibold text-white">Session preferences</h2>{sessionDays.map(day => {
+            const options = sessionChoices.filter(choice => Number(choice.day) === day);
+            const required = day === 1 || day === 2;
+            const field = `day_${day}_session_id`;
+            return <label key={field} className="block space-y-1 text-sm text-white">Day {day}{required ? ' *' : ' (optional)'}
+              <select defaultValue="" className="w-full glass-input px-3.5 py-2.5" {...register(field, { required: required ? `Choose a session for Day ${day}.` : false })}><option value="">{required ? 'Select a session' : 'No session selected'}</option>{options.map((choice, index) => <option key={String(choice.id ?? choice.session_id ?? choice.value ?? index)} value={String(choice.id ?? choice.session_id ?? choice.value ?? '')}>{choice.label || choice.id || choice.value}{choice.venue ? ` · ${choice.venue}` : ''}</option>)}</select>
+              {(errors as any)[field] && <span role="alert" className="text-xs text-app-danger">{String((errors as any)[field].message)}</span>}{submissionFields[field] && <span role="alert" className="text-xs text-app-danger">{submissionFields[field]}</span>}
+            </label>;
+          })}</section>}
           {roleForm.title && roleForm.title !== roleForm.pages[0]?.title && <h2 className="text-xl font-semibold text-white">{roleForm.title}</h2>}
           {roleForm.description && roleForm.description !== roleForm.pages[0]?.description && <p className="text-sm text-app-text-secondary">{roleForm.description}</p>}
           {roleForm.pages.map((page, index) => <section key={page.id || `${page.title}-${index}`} className="space-y-5">
             {page.title && <h2 className="text-xl font-semibold text-white">{page.title}</h2>}
             {page.description && <p className="text-sm text-app-text-secondary">{page.description}</p>}
-            {(page.questions || []).map((question, questionIndex) => <RegistrationQuestionRenderer key={question.id || `${index}-${questionIndex}`} question={question} required={questionRequired(question)} serverError={submissionFields[question.id]} />)}
+            {(page.questions || []).filter(question => question.id !== 'participant_category' && question.id !== 'participant_category_other' && !/^day_\d+_session_id$/.test(question.id)).map((question, questionIndex) => <RegistrationQuestionRenderer key={question.id || `${index}-${questionIndex}`} question={question} required={questionRequired(question)} serverError={submissionFields[question.id]} />)}
           </section>)}
           {standaloneRequiredIds.map(id => <label key={id} className="block space-y-1 text-sm font-semibold text-white">{id.replace(/_/g, ' ')} *<input {...register(id, { required: `${id.replace(/_/g, ' ')} is required.` })} className="w-full glass-input px-3.5 py-2.5 text-sm" />{errors[id] && <span role="alert" className="block text-xs text-app-danger">{String((errors[id] as any).message)}</span>}{submissionFields[id] && <span role="alert" className="block text-xs text-app-danger">{submissionFields[id]}</span>}</label>)}
-          {isStudent && !hasStudentCollegeQuestion && <div role="alert" className="text-sm text-app-danger">The Student template must include the required `student_college` question.</div>}
-          {isOtherRole && !questions.some(question => question.id === 'participant_category_other') && !standaloneRequiredIds.includes('participant_category_other') && <div className="space-y-2"><label htmlFor="participant_category_other" className="block text-sm font-semibold text-white">Please describe your participant category *</label><input id="participant_category_other" {...register('participant_category_other', { required: 'Please describe your participant category.' })} className="w-full glass-input px-3.5 py-2.5 text-sm" />{errors.participant_category_other && <p role="alert" className="text-xs text-app-danger">{String(errors.participant_category_other.message)}</p>}</div>}
-          {!hasPrivacyQuestion && <div role="alert" className="text-sm text-app-danger">The template must include a `privacy_acknowledgment` question.</div>}
+          {isOtherRole && <div className="space-y-2"><label htmlFor="participant_category_other" className="block text-sm font-semibold text-white">Please describe your participant category *</label><input id="participant_category_other" {...register('participant_category_other', { required: 'Please describe your participant category.' })} className="w-full glass-input px-3.5 py-2.5 text-sm" />{errors.participant_category_other && <p role="alert" className="text-xs text-app-danger">{String(errors.participant_category_other.message)}</p>}</div>}
         </div>}
 
         {submissionFields && Object.entries(submissionFields).filter(([key]) => !questions.some(question => question.id === key) && key !== 'full_name' && key !== 'email' && key !== 'role_id').map(([key, message]) => <p key={key} role="alert" className="text-xs text-app-danger">{message}</p>)}
-        <LoadingButton type="submit" isLoading={submissionBusy} disabled={!selectedRoleId || !roleForm || !verifiedEmail || verifiedEmail.toLowerCase() !== email.trim().toLowerCase() || !hasPrivacyQuestion || (isStudent && !hasStudentCollegeQuestion)} loadingText="Submitting registration…">Submit pre-registration</LoadingButton>
+        <LoadingButton type="submit" isLoading={submissionBusy} disabled={!selectedRoleId || !selectedCategory || !roleForm} loadingText="Submitting registration…">Submit pre-registration</LoadingButton>
       </form>
     </FormProvider>
   </main>;
