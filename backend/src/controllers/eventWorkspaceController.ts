@@ -4,6 +4,7 @@ import { config } from '../config/index.js';
 import { resolveAttendanceForm } from '../services/attendanceTemplateService.js';
 import { findExistingStudentCheckIn } from '../services/attendanceCheckInService.js';
 import { findEventParticipantDuplicate, saveEventParticipant } from '../services/participantRegistrationService.js';
+import { ensureSelectedSessionRegistration } from '../services/sessionRegistrationService.js';
 import { resolveEvaluationTemplate } from '../services/evaluationTemplateService.js';
 import { attendanceSupabase } from '../supabase/attendanceClient.js';
 
@@ -119,6 +120,26 @@ export const getEventWorkspaceConfig = async (req: Request, res: Response) => {
     if (req.query.form === 'pre-registration' && (result.status === 410 || (result.status === 200 && result.body?.data?.event?.pre_reg_open === false))) {
       return res.status(410).json({ message: 'Pre-registration is closed.' });
     }
+    if (result.status === 200 && req.query.form === 'pre-registration') {
+      const body = asRecord(result.body) || {};
+      const data = asRecord(body.data) || {};
+      const sessionChoices = await resolveEventSessionChoices(eventId, data.sessionChoices);
+      if (Array.isArray(data.sessionChoices)) data.sessionChoices = sessionChoices;
+      if (data.form) {
+        const form = normalizePreRegistrationTemplateResponse({ data: data.form }, eventId);
+        if (form) {
+          form.data.pages = await hydrateRegistrationSessionOptions(eventId, form.data.pages, sessionChoices);
+          data.form = form.data;
+        }
+      }
+      const databaseForm = await loadDatabaseRegistrationTemplate(eventId);
+      if (databaseForm?.form) {
+        databaseForm.form.pages = await hydrateRegistrationSessionOptions(eventId, databaseForm.form.pages, sessionChoices);
+        data.form = databaseForm.form;
+      }
+      body.data = data;
+      result.body = body;
+    }
     return sendUpstreamResponse(res, result);
   } catch (error) {
     console.error('ZapRoll event config request failed:', error);
@@ -159,6 +180,128 @@ function parseJsonValue(value: unknown): any {
   catch { return value; }
 }
 
+function flattenRegistrationQuestions(items: unknown[], pageIndex: number, path = 'q', inheritedShowIf?: unknown, inheritedRequired = false): any[] {
+  return (items || []).flatMap((value, index) => {
+    const item = asRecord(parseJsonValue(value));
+    if (!item) return [];
+    const currentPath = `${path}_${index + 1}`;
+    const showIf = item.showIf ?? item.show_if ?? inheritedShowIf;
+    const required = item.required ?? item.is_required ?? item.isRequired ?? inheritedRequired;
+    const children = Array.isArray(item.questions) ? item.questions : Array.isArray(item.sections) ? item.sections : null;
+    if (children) {
+      const heading = item.title || item.description ? [{
+        id: String(item.id ?? `registration_group_${pageIndex + 1}_${currentPath}`),
+        type: 'header', label: item.title ?? '', description: item.description ?? item.subtitle,
+        required: false, ...(showIf ? { showIf } : {}),
+      }] : [];
+      return [...heading, ...flattenRegistrationQuestions(children, pageIndex, currentPath, showIf, required)];
+    }
+    return [{
+      ...item,
+      id: item.id ?? item.key ?? item.name ?? `question_${pageIndex + 1}_${currentPath}`,
+      label: item.label ?? item.title ?? item.header ?? item.prompt ?? '',
+      type: item.type ?? item.question_type ?? item.questionType ?? item.input_type ?? item.field_type ?? 'text',
+      required,
+      options: item.options ?? item.choices ?? [],
+      hasOther: item.hasOther ?? item.has_other ?? false,
+      statements: item.statements ?? item.rows ?? [],
+      ...(showIf ? { showIf } : {}),
+    }];
+  });
+}
+
+function sessionChoiceForSchedule(choice: any, schedules: any[]) {
+  const identity = String(typeof choice === 'string' || typeof choice === 'number'
+    ? choice
+    : choice?.session_id ?? choice?.sessionId ?? choice?.id ?? choice?.value ?? '').trim();
+  const label = normalized(typeof choice === 'string' || typeof choice === 'number'
+    ? choice
+    : choice?.label ?? choice?.name ?? choice?.title ?? identity);
+  const direct = schedules.find(schedule => String(schedule.id) === identity)
+    || schedules.find(schedule => normalized(schedule.title) === label)
+    || schedules.find(schedule => label && normalized(schedule.title).includes(label))
+    || schedules.find(schedule => label && normalized(schedule.title) && label.includes(normalized(schedule.title)));
+  if (direct) return direct;
+
+  // Registration option labels often include venue/time text and omit words
+  // used by event_schedule titles (for example, "Opening morning" vs
+  // "Opening Morning Session"). Match the distinctive words instead of
+  // discarding otherwise valid choices during UUID hydration.
+  const tokens = (value: string) => new Set(value
+    .replace(/\b\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b/gi, ' ')
+    .replace(/\b(?:am|pm|auditorium|venue|session|seminar|focusing|on|the|and|of|for|with|a|an)\b/gi, ' ')
+    .match(/[a-z0-9]+/gi) || []);
+  const choiceTokens = tokens(label);
+  if (!choiceTokens.size) return null;
+  const ranked = schedules.map(schedule => {
+    const scheduleTokens = tokens(normalized(schedule.title));
+    const overlap = [...choiceTokens].filter(token => scheduleTokens.has(token)).length;
+    const score = overlap / new Set([...choiceTokens, ...scheduleTokens]).size;
+    return { schedule, score, overlap };
+  }).sort((left, right) => right.score - left.score || right.overlap - left.overlap);
+  return ranked[0]?.overlap >= 2 && ranked[0]?.score >= 0.2 ? ranked[0].schedule : null;
+}
+
+async function resolveEventSessionChoices(eventId: string, source: unknown) {
+  const { data: schedules, error } = await attendanceSupabase.from('event_schedule')
+    .select('id,title,starts_at').eq('event_id', eventId).order('starts_at');
+  if (error) throw error;
+  const configured = Array.isArray(source) ? source : [];
+  const resolved = configured.map((choice: any) => {
+    const schedule = sessionChoiceForSchedule(choice, schedules || []);
+    if (!schedule) return null;
+    const id = String(schedule.id);
+    const day = Number(choice?.day ?? String(choice?.label ?? choice?.name ?? schedule.title ?? '').match(/\bday\s*(\d+)\b/i)?.[1]);
+    return { ...choice, ...(Number.isFinite(day) ? { day } : {}), id, value: id, session_id: id, label: String(choice?.label ?? choice?.name ?? schedule.title ?? id) };
+  }).filter(Boolean);
+  // Some upstream config responses omit sessionChoices (or provide labels that
+  // no longer match edited schedule titles). Build choices from the live rows so
+  // the registration form still receives valid event_schedule UUIDs.
+  const configuredDays = new Set(resolved.map((choice: any) => Number(choice.day)).filter(day => Number.isFinite(day)));
+  const derived = (schedules || []).flatMap((schedule: any) => {
+    const day = Number(String(schedule.title || '').match(/\bday\s*(\d+)\b/i)?.[1]);
+    if (![1, 2, 3].includes(day) || configuredDays.has(day)) return [];
+    const id = String(schedule.id);
+    return [{ day, id, value: id, session_id: id, label: String(schedule.title || id) }];
+  });
+  return [...resolved, ...derived];
+}
+
+async function hydrateRegistrationSessionOptions(eventId: string, pages: any[], configuredChoices: unknown) {
+  const questions = collectQuestions(pages).filter(question => /^day_[123]_session_id$/i.test(String(question?.id || '')));
+  if (!questions.length) return pages;
+  const { data: schedules, error } = await attendanceSupabase.from('event_schedule')
+    .select('id,title,starts_at').eq('event_id', eventId).order('starts_at');
+  if (error) throw error;
+  const choices = Array.isArray(configuredChoices) ? configuredChoices : [];
+  for (const question of questions) {
+    const day = Number(String(question.id).match(/^day_(\d+)_/i)?.[1]);
+    const dayChoices = choices.filter((choice: any) => Number(choice?.day) === day);
+    const configuredOptions = Array.isArray(question.options) ? question.options : [];
+    const candidates = dayChoices.length ? dayChoices : configuredOptions;
+    const hydrate = (options: any[]) => options.map((candidate: any) => {
+      const schedule = sessionChoiceForSchedule(candidate, schedules || []);
+      return schedule ? {
+        value: String(schedule.id),
+        label: String(typeof candidate === 'string' || typeof candidate === 'number'
+          ? candidate
+          : candidate?.label ?? candidate?.name ?? schedule.title ?? schedule.id),
+      } : null;
+    }).filter(Boolean);
+    let hydrated = hydrate(candidates);
+    if (!hydrated.length && dayChoices.length && configuredOptions.length) hydrated = hydrate(configuredOptions);
+    if (!hydrated.length) {
+      for (const schedule of schedules || []) {
+        if (new RegExp(`\\bday\\s*${day}\\b`, 'i').test(String(schedule.title || ''))) {
+          hydrated.push({ value: String(schedule.id), label: String(schedule.title || schedule.id) });
+        }
+      }
+    }
+    question.options = hydrated;
+  }
+  return pages;
+}
+
 function normalizePreRegistrationTemplateResponse(body: unknown, fallbackRoleId: string): any {
   const envelope = asRecord(parseJsonValue(body));
   const wrapped = asRecord(parseJsonValue(envelope?.data));
@@ -179,26 +322,20 @@ function normalizePreRegistrationTemplateResponse(body: unknown, fallbackRoleId:
           ? [template]
           : null;
   if (!rawPages || rawPages.some((page: unknown) => !asRecord(page))) return null;
-  const pages = rawPages.map((page: Record<string, any>, pageIndex: number) => ({
-    ...page,
-    id: page.id ?? page.key,
-    title: page.title ?? page.section_title,
-    description: page.description ?? page.subtitle,
-    questions: (Array.isArray(page.questions) ? page.questions : []).map((question: unknown, questionIndex: number) => {
-      const item = asRecord(question);
-      if (!item) return question;
-      return {
-        ...item,
-        id: item.id ?? item.key ?? item.name ?? `question_${pageIndex + 1}_${questionIndex + 1}`,
-        label: item.label ?? item.title ?? item.header ?? '',
-        type: item.type ?? item.input_type ?? 'text',
-        required: item.required ?? item.is_required ?? false,
-        options: item.options ?? item.choices,
-        hasOther: item.hasOther ?? item.has_other,
-        statements: item.statements ?? item.rows,
-      };
-    }),
-  }));
+  const pages = rawPages.map((page: Record<string, any>, pageIndex: number) => {
+    const title = page.title ?? page.section_title ?? '';
+    const questions = flattenRegistrationQuestions(Array.isArray(page.questions) ? page.questions : [], pageIndex)
+      .map((question: any) => question.type === 'header' && normalized(question.label) === normalized(title)
+        ? { ...question, label: '' }
+        : question);
+    return {
+      ...page,
+      id: page.id ?? page.key,
+      title,
+      description: page.description ?? page.subtitle,
+      questions,
+    };
+  });
 
   const requiredFields = source.requiredFields
     ?? source.required_fields
@@ -215,6 +352,65 @@ function normalizePreRegistrationTemplateResponse(body: unknown, fallbackRoleId:
     requiredFields,
   };
   return { ...(envelope || {}), data: normalizedData };
+}
+
+async function loadDatabaseRegistrationTemplate(pathId: string) {
+  let operation = 'query participant roles by event ID';
+  try {
+  let eventId = pathId;
+  let rolesResult = await attendanceSupabase.from('event_roles')
+    .select('id,event_id,name,registration_template,required_fields').eq('event_id', eventId).order('name');
+  if (rolesResult.error) throw rolesResult.error;
+  let roles = rolesResult.data || [];
+  if (!roles.length) {
+    operation = 'query participant role by role ID';
+    const roleResult = await attendanceSupabase.from('event_roles')
+      .select('id,event_id,name,registration_template,required_fields').eq('id', pathId).maybeSingle();
+    if (roleResult.error) throw roleResult.error;
+    if (roleResult.data) {
+      eventId = String(roleResult.data.event_id);
+      roles = [roleResult.data];
+    }
+  }
+  operation = 'parse participant registration templates';
+  const candidates = roles.map((role: any) => ({ role, template: asRecord(parseJsonValue(role.registration_template)) }))
+    .filter((item: any) => item.template && (Array.isArray(item.template.pages) || Array.isArray(item.template.questions)));
+  if (!candidates.length) return null;
+
+  // Event-wide registration forms need the category question to select a role.
+  // Prefer the most complete template when role rows carry nearly identical copies.
+  const score = (template: any) => {
+    const normalizedForm = normalizePreRegistrationTemplateResponse({ data: { eventId, registration_template: template } }, eventId);
+    const questions = collectQuestions(normalizedForm?.data?.pages || []);
+    return questions.filter((question: any) => /^day_[123]_session_id$/i.test(String(question.id || ''))).length * 10
+      + (questions.some((question: any) => /^(participant_category|category)$/i.test(String(question.id || '')) || /participant category/i.test(String(question.label || ''))) ? 5 : 0)
+      - (roles.length > 1 && questions.some((question: any) => /student.?number/i.test(`${question.id} ${question.label}`)) ? 2 : 0)
+      + questions.length / 1000;
+  };
+  operation = 'normalize selected participant registration template';
+  candidates.sort((left: any, right: any) => score(right.template) - score(left.template));
+  const selected = candidates[0];
+  const fallbackRoleId = roles.length === 1 ? String(selected.role.id) : eventId;
+  const normalizedForm = normalizePreRegistrationTemplateResponse({
+    data: {
+      eventId,
+      roleId: fallbackRoleId,
+      registration_template: selected.template,
+      required_fields: selected.role.required_fields,
+    },
+  }, fallbackRoleId);
+  return { eventId, roleId: fallbackRoleId, form: normalizedForm?.data || null };
+  } catch (caught) {
+    const source = caught as any;
+    const error = new Error(String(source?.message || 'Unable to load participant registration template.')) as Error & Record<string, any>;
+    error.name = String(source?.name || 'RegistrationTemplateLoadError');
+    error.operation = source?.operation || operation;
+    for (const key of ['code', 'details', 'hint', 'status', 'statusCode', 'constraint', 'table', 'column']) {
+      if (source?.[key] !== undefined) error[key] = source[key];
+    }
+    error.cause = caught;
+    throw error;
+  }
 }
 
 export const getEventWorkspaceRoleForm = async (req: Request, res: Response) => {
@@ -267,10 +463,25 @@ export const getEventWorkspaceRoleForm = async (req: Request, res: Response) => 
       });
       return res.status(200).json({ data: { event, roles: rolesResult.data || [], venues, sessions } });
     }
+    if (type === 'pre-registration') {
+      const databaseForm = await loadDatabaseRegistrationTemplate(roleId);
+      if (databaseForm?.form) {
+        databaseForm.form.pages = await hydrateRegistrationSessionOptions(databaseForm.eventId, databaseForm.form.pages, databaseForm.form.sessionChoices);
+        return res.status(200).json({ data: databaseForm.form });
+      }
+    }
     const result = await callZapRoll(`/api/event-workspace/forms/${encodeURIComponent(roleId)}?type=${encodeURIComponent(type)}`);
     if (result.status === 200 && type === 'pre-registration') {
       const normalizedBody = normalizePreRegistrationTemplateResponse(result.body, roleId);
       if (!normalizedBody) return res.status(502).json({ message: 'ZapRoll returned an unsupported registration template structure.' });
+      let sessionChoices = normalizedBody.data.sessionChoices;
+      if (!Array.isArray(sessionChoices) && collectQuestions(normalizedBody.data.pages).some(question => /^day_[123]_session_id$/i.test(String(question.id || '')))) {
+        const configResult = await callZapRoll(`/api/event-workspace/${encodeURIComponent(normalizedBody.data.eventId || roleId)}/config?form=pre-registration`);
+        sessionChoices = configResult.status === 200
+          ? await resolveEventSessionChoices(String(normalizedBody.data.eventId || roleId), configResult.body?.data?.sessionChoices)
+          : [];
+      }
+      normalizedBody.data.pages = await hydrateRegistrationSessionOptions(String(normalizedBody.data.eventId || roleId), normalizedBody.data.pages, sessionChoices);
       return res.status(200).json(normalizedBody);
     }
     if (result.status === 200 && type === 'evaluation') {
@@ -345,7 +556,7 @@ function questionIsVisible(question: any, answers: Record<string, unknown>) {
   return answers[String(condition.questionId ?? condition.question_id ?? '')] === (condition.equals ?? condition.value);
 }
 
-function validateMetadata(template: any, sourceMetadata: unknown, selectedCategory: any = null) {
+function validateMetadata(template: any, sourceMetadata: unknown, selectedCategory: any = null, sessionChoices: any[] = []) {
   const errors: Record<string, string> = {};
   const metadata = sourceMetadata && typeof sourceMetadata === 'object' && !Array.isArray(sourceMetadata)
     ? { ...(sourceMetadata as Record<string, unknown>) }
@@ -364,6 +575,7 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
     ...questions.map(question => String(question.id || '')).filter(Boolean),
     'participant_category',
   ]);
+  for (const choice of sessionChoices) if (choice?.day != null) allowedKeys.add(`day_${choice.day}_session_id`);
   if (studentNumberQuestion) allowedKeys.add('student_number');
   for (const question of questions) {
     if (question.hasOther && question.id) allowedKeys.add(`${question.id}_other`);
@@ -372,12 +584,43 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
     if (!allowedKeys.has(key)) delete metadata[key];
   }
 
+  // Keep the current day_N_session_id fields and also populate the legacy
+  // shape consumed by existing event_participants database validation/triggers.
+  // Existing rows store these UUIDs in session_selections and their labels in
+  // day_N_session_preference; omitting that shape makes a valid selection look
+  // like no session was chosen at insert time.
+  const sessionSelections: Record<string, string> = {};
+  for (const day of [1, 2, 3]) {
+    const key = `day_${day}_session_id`;
+    const rawValue = metadata[key];
+    if (isEmpty(rawValue)) continue;
+    const question = questions.find(item => String(item.id || '').toLowerCase() === key);
+    const option = (question ? questionOptions(question) : []).find(item => item.value === String(rawValue)
+      || item.label.toLowerCase() === String(rawValue).trim().toLowerCase());
+    const sessionId = option?.value || String(rawValue);
+    sessionSelections[String(day)] = sessionId;
+    if (option?.label) metadata[`day_${day}_session_preference`] = option.label;
+  }
+  if (Object.keys(sessionSelections).length) metadata.session_selections = sessionSelections;
+
   for (const question of questions) {
     if (question.id && question.required && String(question.type).toLowerCase() !== 'header' && questionIsVisible(question, metadata) && isEmpty(metadata[String(question.id)])) {
       errors[String(question.id)] = `${question.label || String(question.id)} is required.`;
     }
   }
   if (selectedCategory && isEmpty(metadata.participant_category)) errors.participant_category = 'Choose a participant category.';
+  if (sessionChoices.length) {
+    for (const day of [1, 2, 3]) {
+      const choicesForDay = sessionChoices.filter(choice => Number(choice.day) === day);
+      if (!choicesForDay.length) continue;
+      const key = `day_${day}_session_id`;
+      const value = String(metadata[key] ?? '');
+      if (day < 3 && isEmpty(value)) errors[key] = `Choose a listed session for Day ${day}.`;
+      else if (!isEmpty(value) && !choicesForDay.some(choice => String(choice.id) === value || String(choice.value) === value || String(choice.session_id) === value)) {
+        errors[key] = `Choose a listed session for Day ${day}.`;
+      }
+    }
+  }
 
   for (const question of questions) {
     const id = String(question.id || '');
@@ -453,12 +696,17 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
 
   let fullName = String(req.body?.full_name || '').trim();
   let email = String(req.body?.email || '').trim().toLowerCase();
-  const roleId = String(req.body?.role_id || '');
+  let roleId = String(req.body?.role_id || '').trim();
   if (email && !EMAIL_PATTERN.test(email)) return res.status(400).json({ message: 'Enter a valid email address.', fields: { email: 'Enter a valid email address.' } });
-  if (!UUID_PATTERN.test(roleId)) return res.status(400).json({ message: 'Choose a valid participant category.', fields: { role_id: 'Participant category is required.' } });
+  if (roleId && !UUID_PATTERN.test(roleId)) return res.status(400).json({ message: 'Choose a valid participant category.', fields: { role_id: 'Participant category is invalid.' } });
+  const submittedMetadata = req.body?.metadata && typeof req.body.metadata === 'object' && !Array.isArray(req.body.metadata)
+    ? { ...(req.body.metadata as Record<string, unknown>) }
+    : {};
   const privacyNoticeVersion = config.zaproll.privacyNoticeVersion.trim();
+  let failureStage = 'registration request preparation';
 
   try {
+    failureStage = 'load event registration configuration';
     const configResult = await callZapRoll(`/api/event-workspace/${encodeURIComponent(eventId)}/config?form=pre-registration`);
     if (configResult.status === 410 || configResult.body?.data?.event?.pre_reg_open === false) {
       return res.status(410).json({ message: 'Pre-registration is closed.' });
@@ -467,21 +715,73 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
 
     const event = configResult.body?.data?.event;
     const roles = configResult.body?.data?.roles;
-    const selectedRole = Array.isArray(roles) ? roles.find((role: any) => String(role.id) === roleId) : undefined;
-    if (!event || (event.id && String(event.id) !== eventId) || !selectedRole) return res.status(400).json({ message: 'The selected participant category is not available for this event.' });
-
+    failureStage = 'resolve event session choices';
+    const sessionChoices = await resolveEventSessionChoices(eventId, configResult.body?.data?.sessionChoices);
+    const availableRoles = Array.isArray(roles) ? roles : [];
     const categories = Array.isArray(configResult.body?.data?.participantCategories) ? configResult.body.data.participantCategories : [];
-    const categoryValue = String(req.body?.metadata?.participant_category || '');
-    const selectedCategory = categories.find((category: any) => String(category.value) === categoryValue);
-    if (categories.length && (!selectedCategory || String(selectedCategory.roleId) !== roleId)) {
-      return res.status(400).json({ message: 'Choose a valid participant category.', fields: { participant_category: 'Choose a category for this event.' } });
+    if (!event || (event.id && String(event.id) !== eventId)) return res.status(400).json({ message: 'The event configuration does not match this submission.' });
+    failureStage = 'normalize event registration template';
+    const configTemplate = configResult.body?.data?.form
+      ? normalizePreRegistrationTemplateResponse({ data: configResult.body.data.form }, eventId)
+      : null;
+    const configQuestions = collectQuestions(configTemplate?.data?.pages || []);
+    const categoryQuestion = configQuestions.find(question => /^(participant_category|category)$/i.test(String(question?.id || ''))
+      || /participant category/i.test(String(question?.label || '')));
+    const roleQuestion = configQuestions.find(question => /^(role_id|participant_role|role)$/i.test(String(question?.id || ''))
+      || /participant role/i.test(String(question?.label || '')));
+    const categoryValue = String((categoryQuestion?.id && submittedMetadata[String(categoryQuestion.id)])
+      ?? submittedMetadata.participant_category ?? submittedMetadata.category ?? '').trim();
+    if (categoryValue && categoryQuestion?.id) submittedMetadata.participant_category = categoryValue;
+    const selectedCategory = categories.find((category: any) => String(category.value).toLowerCase() === categoryValue.toLowerCase()
+      || String(category.label || '').toLowerCase() === categoryValue.toLowerCase());
+    const roleAnswer = String((roleQuestion?.id && submittedMetadata[String(roleQuestion.id)])
+      ?? submittedMetadata.role_id ?? '').trim();
+    const roleFromAnswer = availableRoles.find((role: any) => String(role.id) === roleAnswer
+      || String(role.name || '').toLowerCase() === roleAnswer.toLowerCase());
+    if (!roleId) roleId = String(selectedCategory?.roleId || roleFromAnswer?.id || '');
+    if (!roleId && configTemplate?.data?.roleId && availableRoles.some((role: any) => String(role.id) === String(configTemplate.data.roleId))) {
+      roleId = String(configTemplate.data.roleId);
+    }
+    if (!roleId && availableRoles.length === 1) roleId = String(availableRoles[0].id);
+    if (!UUID_PATTERN.test(roleId)) {
+      return res.status(400).json({ message: 'The registration template must provide a participant category or role answer.', fields: { [categoryQuestion?.id || roleQuestion?.id || 'participant_category']: 'Choose a participant category.' } });
+    }
+    const selectedRole = availableRoles.find((role: any) => String(role.id) === roleId);
+    if (!selectedRole) return res.status(400).json({ message: 'The selected participant category is not available for this event.' });
+    if (selectedCategory && String(selectedCategory.roleId) !== roleId) {
+      return res.status(400).json({ message: 'The participant category does not match the selected role.', fields: { [categoryQuestion?.id || 'participant_category']: 'Choose a valid category.' } });
+    }
+    if (!categoryValue) {
+      const onlyRoleCategory = categories.filter((category: any) => String(category.roleId) === roleId);
+      if (onlyRoleCategory.length === 1) submittedMetadata.participant_category = onlyRoleCategory[0].value;
+      else submittedMetadata.participant_category = selectedRole.name;
     }
 
     let template: any = null;
-    const usedConfigForm = Boolean(configResult.body?.data?.form);
-    if (usedConfigForm) {
-      template = normalizePreRegistrationTemplateResponse({ data: configResult.body.data.form }, roleId);
+    // Resolve the selected role's current template from the same Supabase rows
+    // used by the public form GET route. The event-wide ZapRoll config is useful
+    // for category/role selection, but may be absent or stale and must not decide
+    // whether the role template is loaded from the database.
+    failureStage = 'load selected participant role template from database';
+    const databaseRoleForm = await loadDatabaseRegistrationTemplate(roleId);
+    const usedRoleDatabaseForm = Boolean(databaseRoleForm?.form);
+    const usedConfigForm = !usedRoleDatabaseForm && Boolean(configTemplate);
+    if (usedRoleDatabaseForm) {
+      // loadDatabaseRegistrationTemplate returns the normalized form data
+      // object, while the upstream normalizer returns an { data } envelope.
+      // Keep one shape here because the validation and hydration below read
+      // template.data.*.
+      template = {
+        data: {
+          ...databaseRoleForm!.form,
+          eventId: databaseRoleForm!.eventId,
+          roleId: databaseRoleForm!.roleId,
+        },
+      };
+    } else if (usedConfigForm) {
+      template = configTemplate;
     } else {
+      failureStage = 'fetch selected participant role template from ZapRoll';
       const formResult = await callZapRoll(`/api/event-workspace/forms/${encodeURIComponent(roleId)}?type=pre-registration`);
       if (formResult.status === 410) return res.status(410).json({ message: 'Pre-registration is closed.' });
       if (formResult.status !== 200) return sendUpstreamResponse(res, formResult);
@@ -489,9 +789,16 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
     }
     if (!template) return res.status(502).json({ message: 'ZapRoll returned an unsupported registration template structure.' });
     if (usedConfigForm && !template.data.eventId) template.data.eventId = eventId;
-    if (template?.data?.eventId !== eventId || (!usedConfigForm && template?.data?.roleId !== roleId)) {
+    if (template?.data?.eventId !== eventId || ((!usedConfigForm || usedRoleDatabaseForm) && template?.data?.roleId !== roleId)) {
+      console.error('Selected registration template identity mismatch:', {
+        source: usedRoleDatabaseForm ? 'database' : usedConfigForm ? 'event config' : 'ZapRoll role form',
+        eventMatches: template?.data?.eventId === eventId,
+        roleMatches: template?.data?.roleId === roleId,
+      });
       return res.status(400).json({ message: 'The participant category form does not match this event.' });
     }
+    failureStage = 'hydrate registration session choices';
+    template.data.pages = await hydrateRegistrationSessionOptions(eventId, template.data.pages, sessionChoices.length ? sessionChoices : template.data.sessionChoices);
 
     // Keep identity fields template-driven. Some templates call the email question
     // `email_address` or `student_email`; map its answer into the required DB column.
@@ -510,9 +817,6 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
         || label.includes('participant name')
         || label === 'name';
     });
-    const submittedMetadata = req.body?.metadata && typeof req.body.metadata === 'object' && !Array.isArray(req.body.metadata)
-      ? req.body.metadata as Record<string, unknown>
-      : {};
     if (!email && emailQuestion?.id) email = String(submittedMetadata[emailQuestion.id] || '').trim().toLowerCase();
     if (!fullName && nameQuestion?.id) fullName = String(submittedMetadata[nameQuestion.id] || '').trim();
     if (!email) {
@@ -534,10 +838,19 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
       });
     }
 
-    const { metadata, errors } = validateMetadata(template, req.body?.metadata, selectedCategory);
+    for (const question of collectQuestions(template.data.pages).filter(question => /^day_[123]_session_id$/i.test(String(question?.id || '')))) {
+      const key = String(question.id);
+      const rawValue = submittedMetadata[key];
+      if (isEmpty(rawValue)) continue;
+      const option = questionOptions(question).find(item => item.value === String(rawValue) || item.label.toLowerCase() === String(rawValue).trim().toLowerCase());
+      if (option) submittedMetadata[key] = option.value;
+    }
+    failureStage = 'validate registration answers';
+    const { metadata, errors } = validateMetadata(template, submittedMetadata, selectedCategory || { value: submittedMetadata.participant_category }, sessionChoices);
     if (Object.keys(errors).length) return res.status(400).json({ message: 'Review the highlighted answers.', fields: errors });
     if (privacyNoticeVersion) metadata.privacy_notice_version = privacyNoticeVersion;
 
+    failureStage = 'save event participant';
     const saved = await saveEventParticipant({
       eventId,
       roleId,
@@ -559,7 +872,13 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
   } catch (error) {
     const databaseError = error as any;
     const status = Number(databaseError?.status);
-    if ((status === 400 && !databaseError?.code) || status === 409 || status === 503) return res.status(status).json({ message: (error as Error).message });
+    if (databaseError?.code === 'PT400') return res.status(400).json({ message: databaseError.message || 'The registration contains an invalid session selection.' });
+    if (databaseError?.code === 'PT409') return res.status(409).json({ message: databaseError.message || 'This registration conflicts with an existing event record.' });
+    if (databaseError?.code === '23505') return res.status(409).json({ message: 'This participant is already registered for this event.' });
+    if ((status === 400 && !databaseError?.code) || (status === 409 && !databaseError?.code)
+      || (status === 503 && !databaseError?.code && !databaseError?.operation)) {
+      return res.status(status).json({ message: (error as Error).message });
+    }
     const requiredColumn = databaseError?.code === '23502'
       ? String(databaseError?.message || '').match(/null value in column "([^"]+)"/)?.[1]
       : undefined;
@@ -571,13 +890,30 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
         fields: { [fieldId]: `Enter ${label}.` },
       });
     }
-    // Supabase errors can include the full rejected row; log only safe diagnostics.
-    console.error('Pre-registration database submission failed:', {
-      operation: databaseError?.operation || 'participant registration service',
-      code: databaseError?.code,
-      message: databaseError?.message,
+    // Supabase errors can include participant values in details. Keep diagnostics
+    // useful while redacting emails, UUIDs, student numbers, phone numbers, and
+    // unique-key values before they reach runtime logs.
+    const operation = String(databaseError?.operation || failureStage);
+    const code = String(databaseError?.code || 'UNCLASSIFIED_REGISTRATION_ERROR');
+    const redact = (value: unknown) => String(value || '')
+      .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[redacted-email]')
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi, '[redacted-id]')
+      .replace(/\b\d{2}-\d{4}\b/g, '[redacted-student-number]')
+      .replace(/\b(?:\+?63|0)9\d{9}\b/g, '[redacted-phone]')
+      .replace(/Failing row contains \([^\r\n]*\)/gi, 'Failing row contains ([redacted])')
+      .replace(/Key \(([^)]+)\)=\([^)]+\)/g, 'Key ($1)=([redacted])')
+      .slice(0, 1200);
+    console.error('Pre-registration request failed:', {
+      operation,
+      code,
+      message: redact(databaseError?.message),
+      details: redact(databaseError?.details),
+      hint: redact(databaseError?.hint),
     });
-    return res.status(503).json({ message: 'Unable to save the registration to the event participants database.' });
+    return res.status(503).json({
+      message: `Unable to complete registration during ${operation}. Reference: ${code}.`,
+      database_error: { code, operation },
+    });
   }
 };
 
@@ -891,6 +1227,9 @@ export const submitAttendanceCheckIn = async (req: Request, res: Response) => {
       const pData: Record<string, unknown> = { student_number: String(studentNumber) };
       if (Object.keys(rpcAnswers).length) pData.answers = rpcAnswers;
       const rpcName = eventId === 'dd191aad-6220-4683-96e0-c82e051acb9c' ? 'submit_summit_session_attendance' : 'submit_scheduled_student_attendance';
+      if (rpcName === 'submit_summit_session_attendance') {
+        await ensureSelectedSessionRegistration({ eventId, sessionId, identity: { kind: 'student_number', value: studentNumber } });
+      }
       const { data, error } = await attendanceSupabase.rpc(rpcName, { p_event: eventId, p_session: sessionId, p_data: pData });
       if (error) {
         if (error.code === 'PT404') {
@@ -921,6 +1260,9 @@ export const submitAttendanceCheckIn = async (req: Request, res: Response) => {
       const rpcName = eventId === 'dd191aad-6220-4683-96e0-c82e051acb9c'
         ? 'submit_summit_session_attendance'
         : Object.keys(rpcAnswers).length ? 'submit_scheduled_attendance' : 'submit_scheduled_event';
+      if (rpcName === 'submit_summit_session_attendance') {
+        await ensureSelectedSessionRegistration({ eventId, sessionId, identity: { kind: 'email', value: email } });
+      }
       const args = rpcName === 'submit_scheduled_event'
         ? { p_event: eventId, p_action: 'attendance', p_session: sessionId, p_data: pData }
         : { p_event: eventId, p_session: sessionId, p_data: pData };
@@ -939,7 +1281,10 @@ export const submitAttendanceCheckIn = async (req: Request, res: Response) => {
   } catch (error) {
     const status = Number((error as any)?.status);
     if (status >= 400 && status <= 599) return res.status(status).json({ message: (error as Error).message });
-    console.error('Attendance database submission failed:', { code: (error as any)?.code || 'unknown' });
+    console.error('Attendance database submission failed:', {
+      operation: (error as any)?.operation || 'attendance RPC submission',
+      code: (error as any)?.code || 'unknown',
+    });
     return res.status(503).json({ message: 'Unable to save attendance to the database. Please try again.' });
   }
 };

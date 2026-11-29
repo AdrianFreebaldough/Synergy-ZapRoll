@@ -19,6 +19,41 @@ const asRecord = (value: unknown): Record<string, any> | null => {
   return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, any> : null;
 };
 
+function normalizeRegistrationPages(pages: any[]): any[] {
+  const flatten = (items: any[], pageIndex: number, path: string, inheritedShowIf?: unknown, inheritedRequired = false): any[] => items.flatMap((item, index) => {
+    if (!item || typeof item !== 'object') return [];
+    const currentPath = `${path}_${index + 1}`;
+    const showIf = item.showIf ?? item.show_if ?? inheritedShowIf;
+    const required = item.required ?? item.is_required ?? item.isRequired ?? inheritedRequired;
+    const children = Array.isArray(item.questions) ? item.questions : Array.isArray(item.sections) ? item.sections : null;
+    if (children) {
+      const header = item.title || item.description ? [{
+        id: String(item.id ?? `registration_group_${currentPath}`), type: 'header', label: item.title ?? '',
+        description: item.description ?? item.subtitle, required: false, ...(showIf ? { showIf } : {}),
+      }] : [];
+      return [...header, ...flatten(children, pageIndex, currentPath, showIf, required)];
+    }
+    return [{
+      ...item,
+      id: String(item.id ?? item.key ?? item.name ?? `question_${pageIndex + 1}_${currentPath}`),
+      label: item.label ?? item.title ?? item.header ?? item.prompt ?? '',
+      type: item.type ?? item.question_type ?? item.questionType ?? item.input_type ?? item.field_type ?? 'text',
+      required,
+      options: item.options ?? item.choices ?? [],
+      hasOther: item.hasOther ?? item.has_other ?? false,
+      statements: item.statements ?? item.rows ?? [],
+      ...(showIf ? { showIf } : {}),
+    }];
+  });
+  return pages.map((page: any, pageIndex: number) => ({
+    ...page,
+    id: page.id ?? page.key ?? `registration_page_${pageIndex + 1}`,
+    title: page.title ?? page.section_title ?? '',
+    description: page.description ?? page.subtitle ?? '',
+    questions: flatten(Array.isArray(page.questions) ? page.questions : [], pageIndex, `p${pageIndex + 1}`),
+  }));
+}
+
 export const checkEventParticipantDuplicate = async (eventId: string, identity: { studentNumber?: string; email?: string }) => {
   const response = await axios.get<{ exists: boolean; matchedBy?: 'student_number' | 'email'; message?: string }>(
     `${API_URL}/event-workspace/${encodeURIComponent(eventId)}/participants/check-duplicate`,
@@ -155,22 +190,7 @@ export const fetchEventPreRegistrationConfig = async (eventId: string) => {
       title: rawForm.title ?? template.title,
       description: rawForm.description ?? template.description,
       requiredFields: rawForm.requiredFields ?? rawForm.required_fields ?? template.requiredFields ?? template.required_fields ?? [],
-      pages: pagesSource.map((page: any, pageIndex: number) => ({
-        ...page,
-        id: page.id ?? page.key ?? `registration_page_${pageIndex + 1}`,
-        title: page.title ?? page.section_title ?? '',
-        description: page.description ?? page.subtitle ?? '',
-        questions: (Array.isArray(page.questions) ? page.questions : []).map((question: any, questionIndex: number) => ({
-          ...question,
-          id: question.id ?? question.key ?? question.name ?? `question_${pageIndex + 1}_${questionIndex + 1}`,
-          label: question.label ?? question.title ?? question.header ?? '',
-          type: question.type ?? question.input_type ?? 'text',
-          required: question.required ?? question.is_required ?? false,
-          options: question.options ?? question.choices ?? [],
-          hasOther: question.hasOther ?? question.has_other ?? false,
-          statements: question.statements ?? question.rows ?? [],
-        })),
-      })),
+      pages: normalizeRegistrationPages(pagesSource),
     };
   }
   return { ...envelope, data: { ...data, ...(event ? { event } : {}), roles } } as EventWorkspaceConfigResponse;
@@ -201,22 +221,7 @@ export const fetchRolePreRegistrationForm = async (roleId: string) => {
   if (!pages || pages.some((page: any) => !page || typeof page !== 'object')) {
     throw new Error('The registration template has an unsupported structure.');
   }
-  const normalizedPages = pages.map((page: any, pageIndex: number) => ({
-    ...page,
-    id: page.id ?? page.key,
-    title: page.title ?? page.section_title,
-    description: page.description ?? page.subtitle,
-    questions: (Array.isArray(page.questions) ? page.questions : []).map((question: any, questionIndex: number) => ({
-      ...question,
-      id: question?.id ?? question?.key ?? question?.name ?? `question_${pageIndex + 1}_${questionIndex + 1}`,
-      label: question?.label ?? question?.title ?? question?.header ?? '',
-      type: question?.type ?? question?.input_type ?? 'text',
-      required: question?.required ?? question?.is_required ?? false,
-      options: question?.options ?? question?.choices,
-      hasOther: question?.hasOther ?? question?.has_other,
-      statements: question?.statements ?? question?.rows,
-    })),
-  }));
+  const normalizedPages = normalizeRegistrationPages(pages);
   const eventData = asRecord(source.data) || {};
   return {
     ...envelope,

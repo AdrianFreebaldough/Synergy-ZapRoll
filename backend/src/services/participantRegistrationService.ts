@@ -1,5 +1,7 @@
 import { attendanceSupabase } from '../supabase/attendanceClient.js';
 
+const PRE_REGISTRATION_SOURCE = 'pre-reg';
+
 export interface ParticipantRegistrationInput {
   eventId: string;
   roleId: string;
@@ -16,16 +18,26 @@ async function runDatabaseQuery<T extends { error: any }>(operation: string, que
   try {
     const result = await query;
     if (result.error) {
-      const error = result.error as any;
-      error.operation = operation;
-      throw error;
+      throw withDatabaseOperation(result.error, operation);
     }
     return result;
   } catch (caught) {
     const error = caught as any;
-    if (error && typeof error === 'object' && !error.operation) error.operation = operation;
-    throw error;
+    if (error?.operation === operation) throw error;
+    throw withDatabaseOperation(caught, operation);
   }
+}
+
+function withDatabaseOperation(source: unknown, operation: string) {
+  const original = source as any;
+  const error = new Error(String(original?.message || 'Supabase database request failed.')) as Error & Record<string, any>;
+  error.name = String(original?.name || 'SupabaseDatabaseError');
+  error.operation = operation;
+  for (const key of ['code', 'details', 'hint', 'status', 'statusCode', 'constraint', 'table', 'column']) {
+    if (original?.[key] !== undefined) error[key] = original[key];
+  }
+  error.cause = source;
+  return error;
 }
 
 export async function findEventParticipantDuplicate(input: { eventId: string; studentNumber?: string; email?: string }) {
@@ -89,12 +101,16 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
   const priorMetadata = existing?.metadata && typeof existing.metadata === 'object' && !Array.isArray(existing.metadata)
     ? existing.metadata as Record<string, unknown>
     : {};
+  const configuredSource = String(input.source || '').trim().toLowerCase();
   const row = {
     event_id: input.eventId,
     role_id: input.roleId,
     email: input.email || null,
     full_name: input.fullName || null,
-    source: input.source,
+    // This service only creates pre-registrations. Walk-ins are saved through
+    // their own atomic flow, so never let a stale deployment env value violate
+    // event_participants_source_check here.
+    source: configuredSource === PRE_REGISTRATION_SOURCE ? configuredSource : PRE_REGISTRATION_SOURCE,
     metadata: { ...priorMetadata, ...input.metadata },
   };
 

@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React from 'react';
 import { useFormContext, useWatch } from 'react-hook-form';
 import { AttendanceQuestion } from '../../types/eventWorkspace';
 
@@ -6,8 +6,8 @@ const optionsFor = (options: unknown[] = []) => options.map(option => {
   if (typeof option === 'string' || typeof option === 'number') return { value: String(option), label: String(option) };
   if (!option || typeof option !== 'object') return { value: '', label: '' };
   const item = option as Record<string, unknown>;
-  const label = String(item.label ?? item.name ?? item.value ?? item.id ?? '');
-  return { value: String(item.value ?? item.id ?? label), label };
+  const label = String(item.label ?? item.name ?? item.title ?? item.value ?? item.id ?? item.session_id ?? '');
+  return { value: String(item.session_id ?? item.sessionId ?? item.value ?? item.id ?? label), label };
 }).filter(option => option.value && option.label);
 
 const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ question }) => {
@@ -29,9 +29,6 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
   const label = question.label || '';
   const showIf = (question as any).showIf ?? (question as any).show_if;
   const conditionMet = !showIf || allValues[String(showIf.questionId ?? showIf.question_id ?? '')] === (showIf.equals ?? showIf.value);
-  useEffect(() => {
-    if (!conditionMet && value !== undefined) setValue(question.id, undefined, { shouldValidate: true });
-  }, [conditionMet, question.id, setValue, value]);
   if (!conditionMet) return null;
 
   if (type === 'header') return <div className="space-y-1">{label && <h3 className="text-lg font-semibold text-white whitespace-pre-wrap">{label}</h3>}{question.description && <p className="whitespace-pre-wrap text-sm text-app-text-secondary">{question.description}</p>}</div>;
