@@ -12,13 +12,29 @@ export interface ParticipantRegistrationInput {
 
 export const normalizeParticipantStudentNumber = (value: unknown) => String(value ?? '').trim().toUpperCase().replace(/[\s-]+/g, '');
 
+async function runDatabaseQuery<T extends { error: any }>(operation: string, query: PromiseLike<T>): Promise<T> {
+  try {
+    const result = await query;
+    if (result.error) {
+      const error = result.error as any;
+      error.operation = operation;
+      throw error;
+    }
+    return result;
+  } catch (caught) {
+    const error = caught as any;
+    if (error && typeof error === 'object' && !error.operation) error.operation = operation;
+    throw error;
+  }
+}
+
 export async function findEventParticipantDuplicate(input: { eventId: string; studentNumber?: string; email?: string }) {
   if (input.studentNumber?.trim()) {
     const studentNumber = normalizeParticipantStudentNumber(input.studentNumber);
     for (let offset = 0; ; offset += 1000) {
-      const { data, error } = await attendanceSupabase.from('event_participants')
+      const { data, error } = await runDatabaseQuery('duplicate lookup by student number', attendanceSupabase.from('event_participants')
         .select('metadata').eq('event_id', input.eventId).not('metadata->>student_number', 'is', 'null')
-        .order('id', { ascending: true }).range(offset, offset + 999);
+        .order('id', { ascending: true }).range(offset, offset + 999));
       if (error) throw error;
       const rows = data || [];
       if (rows.some((participant: any) => normalizeParticipantStudentNumber(participant.metadata?.student_number) === studentNumber)) {
@@ -29,8 +45,8 @@ export async function findEventParticipantDuplicate(input: { eventId: string; st
   }
   if (input.email?.trim()) {
     const email = input.email.trim().toLowerCase();
-    const { data, error } = await attendanceSupabase.from('event_participants')
-      .select('id').eq('event_id', input.eventId).ilike('email', email).limit(1).maybeSingle();
+    const { data, error } = await runDatabaseQuery('duplicate lookup by email', attendanceSupabase.from('event_participants')
+      .select('id').eq('event_id', input.eventId).ilike('email', email).limit(1).maybeSingle());
     if (error) throw error;
     if (data) return { exists: true, matchedBy: 'email' as const };
   }
@@ -43,9 +59,10 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
     throw Object.assign(new Error('Registration database is not configured. Set SUPABASE_SERVICE_ROLE_KEY.'), { status: 503 });
   }
 
-  const { data: role, error: roleError } = await attendanceSupabase.from('event_roles')
-    .select('name').eq('id', input.roleId).maybeSingle();
+  const { data: role, error: roleError } = await runDatabaseQuery('participant role lookup', attendanceSupabase.from('event_roles')
+    .select('id,name').eq('id', input.roleId).eq('event_id', input.eventId).maybeSingle());
   if (roleError) throw roleError;
+  if (!role) throw Object.assign(new Error('The selected participant category is not configured for this event.'), { status: 400, operation: 'participant role lookup' });
   const isStudent = /student/i.test(String(role?.name || ''));
   const studentNumber = String(input.metadata?.student_number ?? '').trim();
   const duplicate = await findEventParticipantDuplicate({
@@ -58,14 +75,14 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
       : 'This email is already registered for this event.'), { status: 409 });
   }
 
-  const { data: existing, error: lookupError } = await attendanceSupabase
+  const { data: existing, error: lookupError } = await runDatabaseQuery('existing participant lookup', attendanceSupabase
     .from('event_participants')
     .select('id, metadata')
     .eq('event_id', input.eventId)
     .eq('role_id', input.roleId)
     .eq('email', input.email)
     .limit(1)
-    .maybeSingle();
+    .maybeSingle());
 
   if (lookupError) throw lookupError;
 
@@ -98,22 +115,22 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
   }
 
   if (typeof input.capacity === 'number' && Number.isFinite(input.capacity) && input.capacity > 0) {
-    const { count, error } = await attendanceSupabase
+    const { count, error } = await runDatabaseQuery('participant category capacity lookup', attendanceSupabase
       .from('event_participants')
       .select('id', { count: 'exact', head: true })
       .eq('event_id', input.eventId)
-      .eq('role_id', input.roleId);
+      .eq('role_id', input.roleId));
     if (error) throw error;
     if ((count || 0) >= input.capacity) {
       throw Object.assign(new Error('This participant category is full.'), { status: 409 });
     }
   }
 
-  const { data, error } = await attendanceSupabase
+  const { data, error } = await runDatabaseQuery('event participant insert', attendanceSupabase
     .from('event_participants')
     .insert(row)
     .select('id')
-    .single();
+    .single());
   if (error?.code === '23505') {
     throw Object.assign(new Error(isStudent
       ? 'This student ID is already registered for this event.'
