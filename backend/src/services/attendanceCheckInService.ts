@@ -30,7 +30,53 @@ async function withCheckInLock<T>(key: string, operation: () => Promise<T>): Pro
 }
 
 function normalizeStudentNumber(value: unknown) {
-  return String(value ?? '').trim().toUpperCase().replace(/[\s-]+/g, '');
+  // Treat presentation punctuation consistently, but keep leading zeroes intact.
+  return String(value ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+/** Finds an existing session check-in by the participant's stored student number. */
+export async function findExistingStudentCheckIn(input: { eventId: string; sessionId: string; studentNumber: string }) {
+  const target = normalizeStudentNumber(input.studentNumber);
+  if (!target) return null;
+
+  const checkins: Array<{ id: string; participant_id: string; checked_in_at: string }> = [];
+  for (let offset = 0; ; offset += 500) {
+    const { data, error } = await attendanceSupabase.from('event_checkins')
+      .select('id,participant_id,checked_in_at')
+      .eq('event_id', input.eventId)
+      .eq('session_id', input.sessionId)
+      .order('checked_in_at', { ascending: true })
+      .range(offset, offset + 499);
+    if (error) throw error;
+    checkins.push(...(data || []) as typeof checkins);
+    if ((data || []).length < 500) break;
+  }
+  const participantIds = [...new Set(checkins.map(row => String(row.participant_id || '')).filter(Boolean))];
+  if (!participantIds.length) return null;
+
+  const participants: Array<{ id: string; full_name: string; metadata: Record<string, unknown> | null }> = [];
+  for (let offset = 0; offset < participantIds.length; offset += 500) {
+    const { data, error } = await attendanceSupabase.from('event_participants')
+      .select('id,full_name,metadata')
+      .eq('event_id', input.eventId)
+      .in('id', participantIds.slice(offset, offset + 500));
+    if (error) throw error;
+    participants.push(...(data || []) as typeof participants);
+  }
+  const matchingParticipant = participants.find(participant => {
+    const metadata = participant.metadata && typeof participant.metadata === 'object' && !Array.isArray(participant.metadata)
+      ? participant.metadata as Record<string, unknown> : {};
+    const storedNumber = metadata.student_number ?? metadata.studentNumber ?? metadata.Student_Number;
+    return normalizeStudentNumber(storedNumber) === target;
+  });
+  if (!matchingParticipant) return null;
+
+  const checkin = checkins.find(row => String(row.participant_id) === String(matchingParticipant.id));
+  return checkin ? {
+    id: String(checkin.id),
+    checkedInAt: String(checkin.checked_in_at),
+    participant: { id: String(matchingParticipant.id), full_name: String(matchingParticipant.full_name || '') },
+  } : null;
 }
 
 async function resolveParticipant(eventId: string, identity: ParticipantIdentity): Promise<ParticipantRow | null> {
@@ -75,20 +121,6 @@ export async function saveEventCheckIn(input: {
     throw Object.assign(new Error('No registered participant matches the submitted identity for this event.'), { status: 404 });
   }
 
-  const { data: role, error: roleError } = await attendanceSupabase
-    .from('event_roles')
-    .select('name')
-    .eq('id', participant.role_id)
-    .maybeSingle();
-  if (roleError) throw roleError;
-  const isStudentRole = /student/i.test(String(role?.name || ''));
-  if (input.identity.kind === 'student_number' && !isStudentRole) {
-    throw Object.assign(new Error('Student-number check-in is available only to registered students.'), { status: 400 });
-  }
-  if (input.identity.kind === 'email' && isStudentRole) {
-    throw Object.assign(new Error('Students must check in using their student number.'), { status: 400 });
-  }
-
   const lockKey = `${input.eventId}:${input.sessionId}:${participant.id}`;
   return withCheckInLock(lockKey, async () => {
     const { data: existing, error: lookupError } = await attendanceSupabase
@@ -100,7 +132,13 @@ export async function saveEventCheckIn(input: {
       .limit(1)
       .maybeSingle();
     if (lookupError) throw lookupError;
-    if (existing) return { id: String(existing.id), checkedInAt: String(existing.checked_in_at), existing: true };
+    if (existing) return {
+      id: String(existing.id),
+      checkedInAt: String(existing.checked_in_at),
+      created: false,
+      participant: { id: participant.id, full_name: participant.full_name },
+      sessionId: input.sessionId,
+    };
 
     const row = {
       event_id: input.eventId,
@@ -115,24 +153,29 @@ export async function saveEventCheckIn(input: {
       .select('id,checked_in_at')
       .single();
 
+    if (error?.code === '23505') {
+      const { data: raced, error: racedLookupError } = await attendanceSupabase.from('event_checkins')
+        .select('id,checked_in_at').eq('event_id', input.eventId).eq('session_id', input.sessionId)
+        .eq('participant_id', participant.id).limit(1).maybeSingle();
+      if (racedLookupError) throw racedLookupError;
+      if (raced) return {
+        id: String(raced.id),
+        checkedInAt: String(raced.checked_in_at),
+        created: false,
+        participant: { id: participant.id, full_name: participant.full_name },
+        sessionId: input.sessionId,
+      };
+    }
     if (error) {
-      // A database unique constraint, when configured, also protects concurrent
-      // submissions arriving at different backend instances.
-      if (error.code === '23505') {
-        const { data: raced, error: racedLookupError } = await attendanceSupabase
-          .from('event_checkins')
-          .select('id,checked_in_at')
-          .eq('event_id', input.eventId)
-          .eq('session_id', input.sessionId)
-          .eq('participant_id', participant.id)
-          .limit(1)
-          .maybeSingle();
-        if (racedLookupError) throw racedLookupError;
-        if (raced) return { id: String(raced.id), checkedInAt: String(raced.checked_in_at), existing: true };
-      }
       throw error;
     }
 
-    return { id: String(data.id), checkedInAt: String(data.checked_in_at), existing: false };
+    return {
+      id: String(data.id),
+      checkedInAt: String(data.checked_in_at),
+      created: true,
+      participant: { id: participant.id, full_name: participant.full_name },
+      sessionId: input.sessionId,
+    };
   });
 }

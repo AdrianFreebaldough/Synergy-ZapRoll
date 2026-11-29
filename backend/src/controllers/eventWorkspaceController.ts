@@ -1,16 +1,15 @@
-import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { Request, Response } from 'express';
-import { sendEmailVerificationCode } from '../utils/mailer.js';
 import { config } from '../config/index.js';
 import { resolveAttendanceForm } from '../services/attendanceTemplateService.js';
-import { saveEventCheckIn } from '../services/attendanceCheckInService.js';
-import { saveEventParticipant } from '../services/participantRegistrationService.js';
+import { findExistingStudentCheckIn } from '../services/attendanceCheckInService.js';
+import { findEventParticipantDuplicate, saveEventParticipant } from '../services/participantRegistrationService.js';
+import { resolveEvaluationTemplate } from '../services/evaluationTemplateService.js';
+import { attendanceSupabase } from '../supabase/attendanceClient.js';
 
 const SESSION_COOKIE = 'ccs_pre_reg_session';
 const SESSION_TTL_MS = 60 * 60 * 1000;
-const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_COOLDOWN_MS = 60 * 1000;
-const OTP_MAX_ATTEMPTS = 5;
 // ZapRoll role UUIDs are UUID-shaped but may not carry RFC 4122 version/variant nibbles.
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -109,105 +108,6 @@ function findSession(req: Request, eventId: string) {
   return { id, state };
 }
 
-function hashOtp(sessionId: string, code: string) {
-  return createHash('sha256').update(`${sessionId}:${code}`).digest();
-}
-
-export const requestEmailVerification = async (req: Request, res: Response) => {
-  const { eventId } = req.params;
-  const email = String(req.body?.email || '').trim().toLowerCase();
-  const attendanceSessionId = String(req.body?.attendance_session_id || '');
-  const evaluationSessionId = String(req.body?.evaluation_session_id || '');
-  if (!UUID_PATTERN.test(eventId)) return res.status(400).json({ message: 'Invalid event ID.' });
-  if (!EMAIL_PATTERN.test(email)) return res.status(400).json({ message: 'Enter a valid email address.' });
-
-  try {
-    if (attendanceSessionId) {
-      if (!UUID_PATTERN.test(attendanceSessionId)) return res.status(400).json({ message: 'Invalid attendance session ID.' });
-      const attendanceForm = await resolveAttendanceForm(attendanceSessionId, eventId);
-      if (attendanceForm.data.eventId !== eventId) return res.status(400).json({ message: 'The attendance session does not match this event.' });
-    } else if (evaluationSessionId) {
-      const sessionId = evaluationSessionId;
-      if (!UUID_PATTERN.test(sessionId)) return res.status(400).json({ message: 'Invalid evaluation session ID.' });
-      const form = await callZapRoll(`/api/event-workspace/forms/${encodeURIComponent(sessionId)}?type=evaluation`);
-      if (form.status !== 200) return sendUpstreamResponse(res, form);
-      const formData = form.body?.data || form.body;
-      if (String(formData?.eventId || '') !== eventId || String(formData?.sessionId || formData?.id || '') !== sessionId) {
-        return res.status(400).json({ message: 'The evaluation session does not match this event.' });
-      }
-    } else {
-      const eventConfig = await callZapRoll(`/api/event-workspace/${encodeURIComponent(eventId)}/config?form=pre-registration`);
-      if (eventConfig.status === 410 || (eventConfig.status === 200 && eventConfig.body?.data?.event?.pre_reg_open === false)) {
-        return res.status(410).json({ message: 'Pre-registration is closed.' });
-      }
-      if (eventConfig.status !== 200) return sendUpstreamResponse(res, eventConfig);
-    }
-  } catch (error) {
-    const status = Number((error as any)?.status);
-    if (status >= 400 && status <= 599) return res.status(status).json({ message: (error as Error).message });
-    console.error('ZapRoll event check before email verification failed:', error);
-    return res.status(503).json({ message: 'Unable to reach the registration service.' });
-  }
-
-  const now = Date.now();
-  const { id, state } = getOrCreateSession(req, res, eventId);
-  const lastSentAt = emailSendTimes.get(email);
-  if ((state.lastOtpSentAt && now - state.lastOtpSentAt < OTP_COOLDOWN_MS) || (lastSentAt && now - lastSentAt < OTP_COOLDOWN_MS)) {
-    return res.status(429).json({ message: 'Please wait before requesting another verification code.' });
-  }
-
-  const code = String(randomInt(100000, 1_000_000));
-  state.pendingEmail = email;
-  state.verifiedEmail = undefined;
-  state.otpHash = hashOtp(id, code).toString('hex');
-  state.otpExpiresAt = now + OTP_TTL_MS;
-  state.otpAttempts = 0;
-  state.lastOtpSentAt = now;
-  state.expiresAt = now + SESSION_TTL_MS;
-  emailSendTimes.set(email, now);
-
-  try {
-    await sendEmailVerificationCode(email, code);
-    return res.status(200).json({ message: 'Verification code sent. Check your email.' });
-  } catch (error) {
-    state.otpHash = undefined;
-    state.otpExpiresAt = undefined;
-    console.error('Email verification delivery failed:', error);
-    return res.status(503).json({ message: 'Email verification is temporarily unavailable. Please try again later.' });
-  }
-};
-
-export const confirmEmailVerification = (req: Request, res: Response) => {
-  const { eventId } = req.params;
-  const code = String(req.body?.code || '').trim();
-  if (!UUID_PATTERN.test(eventId)) return res.status(400).json({ message: 'Invalid event ID.' });
-  const session = findSession(req, eventId);
-  if (!session?.state.pendingEmail || !session.state.otpHash || !session.state.otpExpiresAt) {
-    return res.status(400).json({ message: 'Request a new verification code first.' });
-  }
-  if (session.state.otpExpiresAt <= Date.now()) {
-    session.state.otpHash = undefined;
-    return res.status(400).json({ message: 'The verification code expired. Request a new code.' });
-  }
-  if (session.state.otpAttempts >= OTP_MAX_ATTEMPTS) {
-    session.state.otpHash = undefined;
-    return res.status(429).json({ message: 'Too many incorrect attempts. Request a new code.' });
-  }
-
-  session.state.otpAttempts += 1;
-  const expected = Buffer.from(session.state.otpHash, 'hex');
-  const received = hashOtp(session.id, code);
-  if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
-    return res.status(400).json({ message: 'That verification code is incorrect.' });
-  }
-
-  session.state.verifiedEmail = session.state.pendingEmail;
-  session.state.otpHash = undefined;
-  session.state.otpExpiresAt = undefined;
-  session.state.expiresAt = Date.now() + SESSION_TTL_MS;
-  return res.status(200).json({ verified: true, email: session.state.verifiedEmail });
-};
-
 export const getEventWorkspaceConfig = async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   const eventId = String(req.params.eventId);
@@ -223,6 +123,27 @@ export const getEventWorkspaceConfig = async (req: Request, res: Response) => {
   } catch (error) {
     console.error('ZapRoll event config request failed:', error);
     return res.status(503).json({ message: 'Unable to reach the registration service.' });
+  }
+};
+
+export const checkEventParticipantDuplicate = async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const eventId = String(req.params.eventId || '');
+  if (!UUID_PATTERN.test(eventId)) return res.status(400).json({ message: 'Invalid event ID.' });
+  const studentNumber = String(req.query.studentNumber || '').trim();
+  const email = String(req.query.email || '').trim().toLowerCase();
+  if (!studentNumber && !EMAIL_PATTERN.test(email)) return res.status(400).json({ message: 'Enter a student number or valid email address.' });
+  try {
+    const result = await findEventParticipantDuplicate({ eventId, studentNumber, email });
+    return res.status(200).json({
+      ...result,
+      ...(result.exists ? { message: result.matchedBy === 'student_number'
+        ? 'This student ID is already registered for this event.'
+        : 'This email is already registered for this event.' } : {}),
+    });
+  } catch (error) {
+    console.error('Participant duplicate lookup failed:', { code: (error as any)?.code, message: (error as Error)?.message });
+    return res.status(503).json({ message: 'Unable to check this participant right now.' });
   }
 };
 
@@ -279,10 +200,8 @@ function normalizePreRegistrationTemplateResponse(body: unknown, fallbackRoleId:
     }),
   }));
 
-  const role = asRecord(source.role) || asRecord(source.event_role) || {};
   const requiredFields = source.requiredFields
     ?? source.required_fields
-    ?? role.required_fields
     ?? template.requiredFields
     ?? template.required_fields
     ?? [];
@@ -302,12 +221,51 @@ export const getEventWorkspaceRoleForm = async (req: Request, res: Response) => 
   res.setHeader('Cache-Control', 'no-store');
   const roleId = String(req.params.roleId);
   const type = String(req.query.type || '');
-  if (!['pre-registration', 'attendance', 'evaluation'].includes(type)) return res.status(400).json({ message: 'The requested form type is not supported.' });
+  if (!['pre-registration', 'attendance', 'evaluation', 'walk-in'].includes(type)) return res.status(400).json({ message: 'The requested form type is not supported.' });
   if (!UUID_PATTERN.test(roleId)) return res.status(400).json({ message: type === 'attendance' ? 'Invalid attendance session ID.' : 'Invalid participant category ID.' });
   try {
     if (type === 'attendance') {
       const attendanceForm = await resolveAttendanceForm(roleId);
       return res.status(200).json(attendanceForm);
+    }
+    if (type === 'evaluation') {
+      const session = await attendanceSupabase.from('event_schedule').select('event_id').eq('id', roleId).maybeSingle();
+      if (session.error) throw session.error;
+      if (!session.data?.event_id) return res.status(404).json({ message: 'Evaluation session was not found.' });
+      const data = await resolveEvaluationTemplate(String(session.data.event_id), { sessionId: roleId });
+      return res.status(200).json({ data });
+    }
+    if (type === 'walk-in') {
+      const { data: event, error: eventError } = await attendanceSupabase.from('events')
+        .select('id,name,event_mode,lifecycle,timezone,walkin_open').eq('id', roleId).maybeSingle();
+      if (eventError) throw eventError;
+      if (!event || event.event_mode !== 'scheduled' || event.lifecycle === 'draft') return res.status(404).json({ message: 'This walk-in form is unavailable.' });
+      if (event.lifecycle === 'archived' || event.walkin_open !== true) return res.status(410).json({ message: 'Walk-in check-in is closed.' });
+      const [rolesResult, venuesResult, sessionsResult] = await Promise.all([
+        attendanceSupabase.from('event_roles').select('id,name,student_priority,registration_capacity,required_fields').eq('event_id', roleId).order('name'),
+        attendanceSupabase.from('event_venues').select('id,name,capacity,role_caps').eq('event_id', roleId).order('name'),
+        attendanceSupabase.from('event_schedule').select('id,venue_id,title,starts_at,ends_at,checkin_opens_at,attendance_open_override,capacity,role_caps,attendance_url,attendance_template,checkins:event_checkins(count)')
+          .eq('event_id', roleId).order('starts_at'),
+      ]);
+      const lookupError = rolesResult.error || venuesResult.error || sessionsResult.error;
+      if (lookupError) throw lookupError;
+      const venues = venuesResult.data || [];
+      const venueNames = new Map(venues.map(venue => [String(venue.id), venue.name]));
+      const now = Date.now();
+      const sessions = (sessionsResult.data || []).filter(session => {
+        if (session.attendance_open_override !== null && session.attendance_open_override !== undefined) return session.attendance_open_override === true;
+        const opensAt = Date.parse(String(session.checkin_opens_at || ''));
+        const endsAt = Date.parse(String(session.ends_at || ''));
+        return Number.isFinite(opensAt) && Number.isFinite(endsAt) && now >= opensAt && now < endsAt;
+      }).map(session => {
+        const checkedIn = Number(session.checkins?.[0]?.count || 0);
+        const capacity = Number(session.capacity || 0);
+        const remainingSeats = capacity > 0 ? Math.max(0, capacity - checkedIn) : null;
+        return { id: session.id, title: session.title, venue: venueNames.get(String(session.venue_id)) || null, attendance_template: session.attendance_template,
+          starts_at: session.starts_at, ends_at: session.ends_at, capacity, checkedIn, remainingSeats,
+          full: capacity > 0 && remainingSeats === 0, role_caps: session.role_caps };
+      });
+      return res.status(200).json({ data: { event, roles: rolesResult.data || [], venues, sessions } });
     }
     const result = await callZapRoll(`/api/event-workspace/forms/${encodeURIComponent(roleId)}?type=${encodeURIComponent(type)}`);
     if (result.status === 200 && type === 'pre-registration') {
@@ -381,12 +339,22 @@ function requiredFieldIds(value: unknown): string[] {
   return [];
 }
 
-function validateMetadata(template: any, roleName: string, sourceMetadata: unknown, configData: any = {}, selectedCategory: any = null) {
+function questionIsVisible(question: any, answers: Record<string, unknown>) {
+  const condition = question?.showIf ?? question?.show_if;
+  if (!condition) return true;
+  return answers[String(condition.questionId ?? condition.question_id ?? '')] === (condition.equals ?? condition.value);
+}
+
+function validateMetadata(template: any, sourceMetadata: unknown, selectedCategory: any = null) {
   const errors: Record<string, string> = {};
   const metadata = sourceMetadata && typeof sourceMetadata === 'object' && !Array.isArray(sourceMetadata)
     ? { ...(sourceMetadata as Record<string, unknown>) }
     : {};
   const questions = collectQuestions(template.data.pages);
+  const studentNumberQuestion = questions.find(question => /student.?number/i.test(`${question?.id || ''} ${question?.label || ''}`));
+  if (studentNumberQuestion?.id && !isEmpty(metadata[String(studentNumberQuestion.id)])) {
+    metadata.student_number = String(metadata[String(studentNumberQuestion.id)]).trim();
+  }
   const privacyQuestion = questions.find(question => question.id === 'privacy_acknowledgment');
   if (!isEmpty(metadata.privacy_acknowledgment)) {
     const consent = canonicalConsent(privacyQuestion, metadata.privacy_acknowledgment);
@@ -394,13 +362,9 @@ function validateMetadata(template: any, roleName: string, sourceMetadata: unkno
   }
   const allowedKeys = new Set<string>([
     ...questions.map(question => String(question.id || '')).filter(Boolean),
-    ...requiredFieldIds(template.data.requiredFields),
-    'participant_category_other', 'referral_source_other', 'privacy_acknowledgment',
     'participant_category',
   ]);
-  const sessionChoices = Array.isArray(configData.sessionChoices) ? configData.sessionChoices : [];
-  for (const choice of sessionChoices) if (choice?.day != null) allowedKeys.add(`day_${choice.day}_session_id`);
-  if (sessionChoices.length) ['day_1_session_id', 'day_2_session_id', 'day_3_session_id'].forEach(key => allowedKeys.add(key));
+  if (studentNumberQuestion) allowedKeys.add('student_number');
   for (const question of questions) {
     if (question.hasOther && question.id) allowedKeys.add(`${question.id}_other`);
   }
@@ -408,22 +372,23 @@ function validateMetadata(template: any, roleName: string, sourceMetadata: unkno
     if (!allowedKeys.has(key)) delete metadata[key];
   }
 
-  const required = new Set(requiredFieldIds(template.data.requiredFields));
   for (const question of questions) {
-    if (question.id && question.required && String(question.type).toLowerCase() !== 'header') required.add(String(question.id));
+    if (question.id && question.required && String(question.type).toLowerCase() !== 'header' && questionIsVisible(question, metadata) && isEmpty(metadata[String(question.id)])) {
+      errors[String(question.id)] = `${question.label || String(question.id)} is required.`;
+    }
   }
-  if (selectedCategory) required.add('participant_category');
-  if (selectedCategory ? selectedCategory.hasOther === true : normalized(roleName) === 'other') required.add('participant_category_other');
-  if (sessionChoices.length) { required.add('day_1_session_id'); required.add('day_2_session_id'); required.delete('day_3_session_id'); }
-
-  for (const key of required) {
-    if (key === 'full_name' || key === 'email' || key === 'role_id') continue;
-    if (isEmpty(metadata[key])) errors[key] = `${key.replace(/_/g, ' ')} is required.`;
-  }
+  if (selectedCategory && isEmpty(metadata.participant_category)) errors.participant_category = 'Choose a participant category.';
 
   for (const question of questions) {
     const id = String(question.id || '');
-    if (!id || normalized(question.type) === 'header' || isEmpty(metadata[id])) continue;
+    if (!id) continue;
+    if (!questionIsVisible(question, metadata)) {
+      delete metadata[id];
+      delete metadata[`${id}_other`];
+      if (question === studentNumberQuestion) delete metadata.student_number;
+      continue;
+    }
+    if (normalized(question.type) === 'header' || isEmpty(metadata[id])) continue;
     if (normalized(question.type) === 'likert' && Array.isArray(question.statements)) {
       const answer = metadata[id];
       if (!answer || typeof answer !== 'object' || Array.isArray(answer)) {
@@ -461,43 +426,21 @@ function validateMetadata(template: any, roleName: string, sourceMetadata: unkno
       }
       if ((question.hasOther || id === 'referral_source') && isOtherAnswer(question, metadata[id])) {
         const otherKey = `${id}_other`;
-        required.add(otherKey);
         if (isEmpty(metadata[otherKey])) errors[otherKey] = 'Please provide the other option.';
       }
     }
   }
 
-  const hasOtherCategory = selectedCategory ? selectedCategory.hasOther === true : normalized(roleName) === 'other';
-  if (hasOtherCategory && isEmpty(metadata.participant_category_other)) {
-    errors.participant_category_other = 'Please describe your participant category.';
-  } else if (!hasOtherCategory) {
-    delete metadata.participant_category_other;
-  }
-  const referralQuestion = questions.find(question => question.id === 'referral_source');
-  if (isOtherAnswer(referralQuestion, metadata.referral_source) && isEmpty(metadata.referral_source_other)) {
-    errors.referral_source_other = 'Please describe your referral source.';
-  } else if (normalized(metadata.referral_source) !== 'other') {
-    delete metadata.referral_source_other;
-  }
-
   const privacy = normalized(metadata.privacy_acknowledgment);
-  if (privacy && !['agree', 'decline'].includes(privacy)) {
+  if (privacy && !['agree', 'i agree', 'decline', 'i do not agree'].includes(privacy)) {
     errors.privacy_acknowledgment = 'Choose agree or decline for the privacy notice.';
-  } else if (privacy === 'decline') {
+  } else if (privacyQuestion?.required && (privacy === 'decline' || privacy === 'i do not agree')) {
     errors.privacy_acknowledgment = 'You must agree to the privacy notice to complete registration.';
   }
 
   for (const [key, value] of Object.entries(metadata)) {
     if (/^(student_number|.*(?:contact|phone|mobile|telephone).*)$/i.test(key) && value !== undefined && value !== null) {
       metadata[key] = String(value);
-    }
-    if (/^day_.*_session_id$/i.test(key)) {
-      if (typeof value !== 'string' || !UUID_PATTERN.test(value)) errors[key] = 'Choose a valid session.';
-      else {
-        const day = Number(String(key).match(/^day_(\d+)_session_id$/i)?.[1]);
-        const dayChoices = sessionChoices.filter((choice: any) => Number(choice.day) === day);
-        if (!dayChoices.length || !dayChoices.some((choice: any) => String(choice.id ?? choice.session_id ?? choice.value) === value)) errors[key] = 'Choose a valid session for this day.';
-      }
     }
   }
 
@@ -550,11 +493,6 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'The participant category form does not match this event.' });
     }
 
-    template.data.requiredFields = [...new Set([
-      ...requiredFieldIds(template.data.requiredFields),
-      ...requiredFieldIds(selectedRole.required_fields),
-    ])];
-
     // Keep identity fields template-driven. Some templates call the email question
     // `email_address` or `student_email`; map its answer into the required DB column.
     const templateQuestions = collectQuestions(template.data.pages);
@@ -596,7 +534,7 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
       });
     }
 
-    const { metadata, errors } = validateMetadata(template, String(selectedRole.name), req.body?.metadata, configResult.body?.data || {}, selectedCategory);
+    const { metadata, errors } = validateMetadata(template, req.body?.metadata, selectedCategory);
     if (Object.keys(errors).length) return res.status(400).json({ message: 'Review the highlighted answers.', fields: errors });
     if (privacyNoticeVersion) metadata.privacy_notice_version = privacyNoticeVersion;
 
@@ -652,7 +590,6 @@ function validateFeedbackAnswers(form: any, source: unknown) {
   requiredFields.forEach(id => allowed.add(id));
   for (const question of questions) {
     if (question?.hasOther && question.id) allowed.add(`${question.id}_other`);
-    if (normalized(question?.type) === 'likert' && Array.isArray(question.statements)) question.statements.forEach((_: unknown, index: number) => allowed.add(`${question.id}_s${index}`));
   }
   for (const key of Object.keys(answers)) if (!allowed.has(key)) delete answers[key];
   const errors: Record<string, string> = {};
@@ -663,16 +600,22 @@ function validateFeedbackAnswers(form: any, source: unknown) {
     const id = String(question?.id || '');
     if (!id || ['header', 'display', 'privacy_notice', 'notice'].includes(normalized(question.type))) continue;
     if (normalized(question.type) === 'likert' && Array.isArray(question.statements)) {
+      const response = answers[id] && typeof answers[id] === 'object' && !Array.isArray(answers[id]) ? answers[id] as Record<string, unknown> : {};
+      const choices = choicesForLikert(question);
       for (let index = 0; index < question.statements.length; index++) {
-        const statementKey = `${id}_s${index}`;
-        const answer = answers[statementKey];
-        if (question.required && isEmpty(answer)) errors[statementKey] = 'Answer this statement.';
-        else if (!isEmpty(answer) && (!Number.isFinite(Number(answer)) || Number(answer) < 1 || Number(answer) > 5)) errors[statementKey] = 'Choose a valid rating.';
+        const answer = response[String(index)];
+        if (question.required && isEmpty(answer)) errors[`${id}.${index}`] = 'Answer this statement.';
+        else if (!isEmpty(answer) && choices.length
+          ? !choices.some(option => option.value === String(answer) || option.label === String(answer))
+          : !isEmpty(answer) && (!Number.isFinite(Number(answer)) || Number(answer) < 1 || Number(answer) > 5)) {
+          errors[`${id}.${index}`] = 'Choose a valid response.';
+        }
       }
       continue;
     }
     const value = answers[id];
-    if (question.required && (isEmpty(value) || (normalized(question.type) === 'privacy' && value !== true))) {
+    const privacyAccepted = value === true || ['agree', 'i agree'].includes(String(value ?? '').trim().toLowerCase());
+    if (question.required && (isEmpty(value) || (normalized(question.type) === 'privacy' && !privacyAccepted))) {
       errors[id] = `${question.label || id} is required.`;
       continue;
     }
@@ -716,6 +659,8 @@ function validateFeedbackAnswers(form: any, source: unknown) {
 }
 
 function feedbackQuestionVisible(question: any, answers: Record<string, unknown>) {
+  const showIf = question?.showIf ?? question?.show_if;
+  if (showIf && answers[String(showIf.questionId ?? showIf.question_id ?? '')] !== (showIf.equals ?? showIf.value)) return false;
   return (Array.isArray(question?.visibility) ? question.visibility : []).every((condition: any) => {
     const actual = answers[String(condition.fieldId || '')];
     const expected = String(condition.value ?? '');
@@ -725,36 +670,44 @@ function feedbackQuestionVisible(question: any, answers: Record<string, unknown>
   });
 }
 
-/** Server-side proxy for the documented ZapRoll session feedback contract. */
+/** Validate and persist feedback through the server-only scheduled-event client. */
 export const submitEvaluationFeedback = async (req: Request, res: Response) => {
   const eventId = String(req.params.eventId || '');
   const sessionId = String(req.body?.session_id || '');
   if (!UUID_PATTERN.test(eventId) || !UUID_PATTERN.test(sessionId)) return res.status(400).json({ message: 'Valid event and evaluation session IDs are required.' });
-  const session = findSession(req, eventId);
-  if (!session?.state.verifiedEmail) return res.status(401).json({ message: 'Verify your email before submitting feedback.' });
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  if (!EMAIL_PATTERN.test(email)) return res.status(400).json({ message: 'Enter a valid email address.', fields: { email: 'Enter a valid email address.' } });
   try {
-    const formResult = await callZapRoll(`/api/event-workspace/forms/${encodeURIComponent(sessionId)}?type=evaluation`);
-    if (formResult.status !== 200) return sendUpstreamResponse(res, formResult);
-    const form = normalizePreRegistrationTemplateResponse(formResult.body, sessionId);
-    if (!form) return res.status(502).json({ message: 'ZapRoll returned an unsupported evaluation template structure.' });
-    const formData = form.data;
-    const resolvedSessionId = String(formData.sessionId ?? formData.session_id ?? formData.id ?? sessionId);
-    if (String(formData.eventId || '') !== eventId || resolvedSessionId !== sessionId) return res.status(404).json({ message: 'The evaluation form does not match this event and session.' });
+    const form = { data: await resolveEvaluationTemplate(eventId, { sessionId }) };
     const validation = validateFeedbackAnswers(form, req.body?.answers);
     if (Object.keys(validation.errors).length) return res.status(400).json({ message: 'Review the highlighted feedback answers.', fields: validation.errors });
-
-    const upstream = await callZapRoll(`/api/event-workspace/${encodeURIComponent(eventId)}/submissions/feedback`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sessionId, email: session.state.verifiedEmail, answers: validation.answers }),
-    });
-    if (upstream.status === 200 || upstream.status === 201) {
-      verificationSessions.delete(session.id);
-      res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; SameSite=${process.env.NODE_ENV === 'production' ? 'None' : 'Lax'}; Path=/api/event-workspace; Max-Age=0${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`);
-    }
-    return sendUpstreamResponse(res, upstream);
+    const { data: participant, error: participantError } = await attendanceSupabase.from('event_participants')
+      .select('id').eq('event_id', eventId).ilike('email', email).limit(1).maybeSingle();
+    if (participantError) throw participantError;
+    if (!participant) return res.status(404).json({ message: 'No participant with this email was found for the event.' });
+    const { data: attendance, error: attendanceError } = await attendanceSupabase.from('event_checkins')
+      .select('id').eq('event_id', eventId).eq('session_id', sessionId).eq('participant_id', participant.id).limit(1).maybeSingle();
+    if (attendanceError) throw attendanceError;
+    if (!attendance) return res.status(403).json({ message: 'Feedback is available only to participants who checked in to this session.' });
+    const { data: existing, error: duplicateError } = await attendanceSupabase.from('event_session_feedback')
+      .select('id').eq('event_id', eventId).eq('session_id', sessionId).eq('participant_id', participant.id).limit(1).maybeSingle();
+    if (duplicateError) throw duplicateError;
+    if (existing) return res.status(409).json({ message: 'You have already submitted feedback for this session.' });
+    const { data, error } = await attendanceSupabase.from('event_session_feedback').insert({
+      event_id: eventId,
+      session_id: sessionId,
+      participant_id: participant.id,
+      email,
+      answers: validation.answers,
+      submitted_at: new Date().toISOString(),
+    }).select('id').single();
+    if (error?.code === '23505') return res.status(409).json({ message: 'You have already submitted feedback for this session.' });
+    if (error) throw error;
+    return res.status(201).json({ message: 'Feedback submitted successfully.', data: { submission_id: data.id } });
   } catch (error) {
-    console.error('ZapRoll evaluation feedback submission failed:', error);
+    const status = Number((error as any)?.status);
+    if (status >= 400 && status <= 599) return res.status(status).json({ message: (error as Error).message });
+    console.error('Evaluation feedback database submission failed:', error);
     return res.status(503).json({ message: 'Feedback service is temporarily unavailable.' });
   }
 };
@@ -837,34 +790,16 @@ function validateAttendanceAnswers(template: any, source: unknown) {
 }
 
 function choicesForLikert(question: any) {
-  return questionOptions({ ...question, type: 'choice' });
-}
-
-function roleMetadataFieldIds(value: unknown): string[] {
-  if (Array.isArray(value)) return value.map(item => typeof item === 'string'
-    ? item
-    : String((item as any)?.id || (item as any)?.field || (item as any)?.key || (item as any)?.name || ''))
-    .map(field => field.replace(/^metadata\./, '')).filter(Boolean);
-  if (value && typeof value === 'object') return Object.keys(value as Record<string, unknown>).map(field => field.replace(/^metadata\./, ''));
-  return [];
-}
-
-function roleMetadataFieldDefinitions(value: unknown): Array<{ id: string; required: boolean; options: Array<{ value: string; label: string }> }> {
-  const entries: Array<[string, any]> = Array.isArray(value)
-    ? value.map((item: any, index) => [String(item?.id || item?.field || item?.key || item?.name || `field_${index + 1}`), item])
-    : value && typeof value === 'object'
-      ? Object.entries(value as Record<string, unknown>)
-      : [];
-  return entries.map(([rawId, raw]) => {
-    const id = rawId.replace(/^metadata\./, '');
-    const item = raw && typeof raw === 'object' ? raw as Record<string, any> : {};
-    const options = Array.isArray(item.options) ? item.options.map((option: any) => {
-      if (typeof option === 'string') return { value: option, label: option };
-      const label = String(option?.label ?? option?.name ?? option?.value ?? option?.id ?? '');
-      return { value: String(option?.value ?? option?.id ?? label), label };
-    }).filter((option: { value: string; label: string }) => option.value && option.label) : [];
-    return { id, required: Array.isArray(value) ? item.required !== false : Boolean(raw), options };
-  }).filter(field => field.id);
+  const direct = questionOptions({ ...question, type: 'choice' });
+  if (direct.length) return direct;
+  const scale = question.likertScaleType ?? question.likert_scale_type ?? question.config?.likertScaleType;
+  if (Array.isArray(scale)) return scale.map((item: any, index: number) => ({ value: String(item?.value ?? item?.id ?? item?.label ?? item), label: String(item?.label ?? item?.name ?? item?.value ?? item) })).filter((item: any) => item.value && item.label);
+  if (typeof scale === 'string' && /[,|;]/.test(scale)) return scale.split(/[,|;]/).map((item: string) => item.trim()).filter(Boolean).map((item: string) => ({ value: item, label: item }));
+  const min = Number(question.config?.scale_start ?? question.min ?? 1);
+  const max = Number(question.config?.scale_end ?? question.max ?? (typeof scale === 'string' && /\d/.test(scale) ? 5 : 5));
+  return Number.isInteger(min) && Number.isInteger(max) && max >= min && max - min <= 20
+    ? Array.from({ length: max - min + 1 }, (_, index) => ({ value: String(min + index), label: String(min + index) }))
+    : [];
 }
 
 function isStudentCheckInRateLimited(req: Request, sessionId: string) {
@@ -891,124 +826,119 @@ export const submitAttendanceCheckIn = async (req: Request, res: Response) => {
   const checkinMode = String(req.body?.checkin_mode || '');
   if (!UUID_PATTERN.test(eventId)) return res.status(400).json({ message: 'Invalid event ID.' });
   if (!UUID_PATTERN.test(sessionId)) return res.status(400).json({ message: 'A valid attendance session is required.' });
-  if (checkinMode && checkinMode !== 'student-checkin') return res.status(400).json({ message: 'The requested check-in mode is not supported.' });
+  if (checkinMode && !['student-checkin', 'walk-in'].includes(checkinMode)) return res.status(400).json({ message: 'The requested check-in mode is not supported.' });
   try {
+    if (checkinMode === 'walk-in') {
+      const email = String(req.body?.email || '').trim();
+      const fullName = String(req.body?.full_name || '').trim();
+      const roleId = String(req.body?.role_id || '');
+      const metadata = req.body?.metadata && typeof req.body.metadata === 'object' && !Array.isArray(req.body.metadata)
+        ? { ...(req.body.metadata as Record<string, unknown>) } : {};
+      const answers = req.body?.answers && typeof req.body.answers === 'object' && !Array.isArray(req.body.answers)
+        ? { ...(req.body.answers as Record<string, unknown>) } : {};
+      if (!EMAIL_PATTERN.test(email)) return res.status(400).json({ message: 'Enter a valid email address.', fields: { email: 'Enter a valid email address.' } });
+      if (!fullName) return res.status(400).json({ message: 'Full name is required.', fields: { full_name: 'Full name is required.' } });
+      if (!UUID_PATTERN.test(roleId)) return res.status(400).json({ message: 'Choose a valid participant category.', fields: { role_id: 'Participant category is required.' } });
+      const pData: Record<string, unknown> = { email, full_name: fullName, role_id: roleId, metadata };
+      if (Object.keys(answers).length) pData.answers = answers;
+      const { data, error } = await attendanceSupabase.rpc('submit_scheduled_walkin', { p_event: eventId, p_session: sessionId, p_data: pData });
+      if (error) {
+        const status = /^PT400$/.test(error.code || '') ? 400 : /^PT404$/.test(error.code || '') ? 404 : /^PT409$/.test(error.code || '') ? 409 : /^PT410$/.test(error.code || '') ? 410 : 503;
+        return res.status(status).json({ message: error.code === 'PT409' && /already checked|duplicate/i.test(error.message)
+          ? 'You have already checked in to this session.' : error.message || 'Unable to save walk-in check-in.' });
+      }
+      const result: any = Array.isArray(data) ? data[0] : data;
+      return res.status(result?.created === false ? 200 : 201).json({ message: 'Check-in confirmed!', data: {
+        checkin_id: result?.checkin_id, checked_in_at: result?.checked_in_at, created: result?.created !== false,
+        participant: { id: result?.participant_id, full_name: fullName }, session: { id: result?.session_id || sessionId },
+      } });
+    }
     const template = await resolveAttendanceForm(sessionId, eventId);
     if (template?.data?.eventId !== eventId || template?.data?.sessionId !== sessionId) {
       return res.status(400).json({ message: 'The attendance form does not match this event and session.' });
     }
 
-    const answersResult = validateAttendanceAnswers(template, req.body?.answers);
-    if (Object.keys(answersResult.errors).length) {
-      return res.status(400).json({ message: 'Review the highlighted answers.', fields: answersResult.errors });
-    }
-    const attendanceQuestionsConfigured = attendanceQuestions(template);
-    const confirmationQuestion = attendanceQuestionsConfigured.find((question: any) => {
-      const id = normalized(question?.id);
-      const label = normalized(question?.label ?? question?.prompt ?? question?.text);
-      return ['attendance_confirmation', 'confirm_attendance', 'attendance_confirmed'].includes(id)
-        || /confirm.*(attendance|present)|physically present/.test(label);
-    });
-    if (!confirmationQuestion) {
-      return res.status(400).json({ message: 'The attendance template must include a required attendance confirmation question.' });
-    }
-    const confirmationId = String(confirmationQuestion.id);
-    const confirmationValue = answersResult.answers[confirmationId];
-    const confirmationText = (Array.isArray(confirmationValue) ? confirmationValue : [confirmationValue])
-      .map(value => String(value ?? '').trim().toLowerCase()).join(' ');
-    if (isEmpty(confirmationValue) || !/(confirm|present|agree|^yes$|^true$)/.test(confirmationText)) {
-      return res.status(400).json({
-        message: 'Confirm that you are physically present before checking in.',
-        fields: { [confirmationId]: 'Attendance confirmation is required.' },
-      });
-    }
-    const attendanceAnswers = { ...(answersResult.answers as Record<string, unknown>) };
-
-    // New clients submit only configured template answers. Identity is resolved from a
-    // template answer (student number) or an existing server-verified email session.
-    // Legacy clients may continue to send identity_mode during the transition.
     const identity = template?.data?.identity && typeof template.data.identity === 'object' ? template.data.identity : {};
     const studentNumberField = String(identity.studentNumberField || identity.student_number_field || 'student_number');
     const emailField = String(identity.emailField || identity.email_field || 'email');
+    const submittedAnswers = req.body?.answers && typeof req.body.answers === 'object' && !Array.isArray(req.body.answers)
+      ? { ...(req.body.answers as Record<string, unknown>) } : {};
+    if (req.body?.student_number !== undefined) submittedAnswers[studentNumberField] = String(req.body.student_number);
+    if (req.body?.email !== undefined) submittedAnswers[emailField] = String(req.body.email);
+    const answersResult = validateAttendanceAnswers(template, submittedAnswers);
+    if (Object.keys(answersResult.errors).length) {
+      return res.status(400).json({ message: 'Review the highlighted answers.', fields: answersResult.errors });
+    }
+    // Identity stays in its dedicated top-level RPC field; only non-identity answers
+    // are sent in p_data.answers.
     const answerRecord = answersResult.answers as Record<string, unknown>;
-    const answerStudentNumber = String(answerRecord[studentNumberField] ?? '').trim();
-    const answerEmail = String(answerRecord[emailField] ?? '').trim();
+    const answerStudentNumber = String(req.body?.student_number ?? answerRecord[studentNumberField] ?? '').trim();
+    const answerEmail = String(req.body?.email ?? answerRecord[emailField] ?? '').trim();
     const verifiedSession = findSession(req, eventId);
     if (!req.body?.identity_mode && answerStudentNumber && answerEmail) {
       return res.status(400).json({ message: 'Submit only the identity answer selected by the attendance template.', fields: { [studentNumberField]: 'Choose one identity method.' } });
     }
-    const mode = String(req.body?.identity_mode || (answerStudentNumber ? 'student_number' : answerEmail || verifiedSession?.state.verifiedEmail ? 'verified_email' : ''));
-
+    const mode = String(answerStudentNumber ? 'student_number' : answerEmail || verifiedSession?.state.verifiedEmail ? 'verified_email' : '');
+    if (answerStudentNumber && answerEmail) return res.status(400).json({ message: 'Submit either a student number or email, not both.' });
+    const rpcAnswers = { ...answerRecord };
+    delete rpcAnswers[studentNumberField];
+    delete rpcAnswers[emailField];
     if (mode === 'student_number') {
-      const studentNumber = String(req.body?.student_number || answerStudentNumber).trim();
+      const studentNumber = answerStudentNumber;
       if (!studentNumber) return res.status(400).json({ message: 'Student number is required.', fields: { student_number: 'Enter your student number.' } });
       if (isStudentCheckInRateLimited(req, sessionId)) return res.status(429).json({ message: 'Too many student-number attempts. Please wait before trying again.' });
-      const saved = await saveEventCheckIn({
-        eventId,
-        sessionId,
-        identity: {
-          kind: 'student_number',
-          value: studentNumber,
-          metadataField: String(identity.studentNumberMetadataField || identity.student_number_metadata_field || 'student_number'),
-        },
-        answers: attendanceAnswers,
-      });
-      return res.status(saved.existing ? 200 : 201).json({
-        message: saved.existing ? 'Attendance was already recorded for this session.' : 'Attendance recorded successfully.',
-        data: { checkin_id: saved.id, checked_in_at: saved.checkedInAt },
-      });
-    } else if (mode === 'verified_email') {
-      const email = req.body?.identity_mode ? verifiedSession?.state.verifiedEmail : (answerEmail || verifiedSession?.state.verifiedEmail);
-      if (!email) return res.status(400).json({ message: 'The attendance template must provide an email identity answer.' });
-      if (req.body?.identity_mode && !verifiedSession?.state.verifiedEmail) return res.status(401).json({ message: 'Verify your email before checking in.' });
-      const roleId = String(req.body?.role_id || answerRecord.role_id || '');
-      const fullName = String(req.body?.full_name || answerRecord.full_name || '').trim();
-      const sourceMetadata = req.body?.metadata && typeof req.body.metadata === 'object' && !Array.isArray(req.body.metadata)
-        ? { ...(req.body.metadata as Record<string, unknown>) }
-        : {};
-      const isWalkIn = Boolean(roleId || fullName || Object.keys(sourceMetadata).length);
-      if (isWalkIn) {
-        if (!UUID_PATTERN.test(roleId)) return res.status(400).json({ message: 'Choose a valid participant category.', fields: { role_id: 'Participant category is required.' } });
-        if (!fullName) return res.status(400).json({ message: 'Full name is required for walk-in check-in.', fields: { full_name: 'Full name is required.' } });
-
-        const configResult = await callZapRoll(`/api/event-workspace/${encodeURIComponent(eventId)}/config`);
-        if (configResult.status !== 200) return sendUpstreamResponse(res, configResult);
-        const roles = configResult.body?.data?.roles;
-        const selectedRole = Array.isArray(roles) ? roles.find((role: any) => String(role.id) === roleId) : undefined;
-        if (!selectedRole) return res.status(400).json({ message: 'The selected category is not available for this event.', fields: { role_id: 'Choose a category for this event.' } });
-
-        const errors: Record<string, string> = {};
-        const definitions = roleMetadataFieldDefinitions(selectedRole.required_fields);
-        const allowedMetadata = new Set(roleMetadataFieldIds(selectedRole.required_fields));
-        for (const fieldId of allowedMetadata) {
-          if (sourceMetadata[fieldId] === undefined && answerRecord[fieldId] !== undefined) sourceMetadata[fieldId] = answerRecord[fieldId];
-        }
-        for (const key of Object.keys(sourceMetadata)) if (!allowedMetadata.has(key)) delete sourceMetadata[key];
-        for (const field of definitions) {
-          const fieldValue = sourceMetadata[field.id];
-          if (field.required && isEmpty(fieldValue)) errors[field.id] = `${field.id.replace(/_/g, ' ')} is required.`;
-          else if (!isEmpty(fieldValue) && field.options.length) {
-            const selected = Array.isArray(fieldValue) ? fieldValue.map(String) : [String(fieldValue)];
-            if (selected.some(option => !field.options.some(allowed => allowed.value === option || allowed.label === option))) errors[field.id] = 'Select a valid option.';
+      const pData: Record<string, unknown> = { student_number: String(studentNumber) };
+      if (Object.keys(rpcAnswers).length) pData.answers = rpcAnswers;
+      const rpcName = eventId === 'dd191aad-6220-4683-96e0-c82e051acb9c' ? 'submit_summit_session_attendance' : 'submit_scheduled_student_attendance';
+      const { data, error } = await attendanceSupabase.rpc(rpcName, { p_event: eventId, p_session: sessionId, p_data: pData });
+      if (error) {
+        if (error.code === 'PT404') {
+          try {
+            const existing = await findExistingStudentCheckIn({ eventId, sessionId, studentNumber });
+            if (existing) return res.status(409).json({
+              message: 'You have already checked in to this session.',
+              data: { checkin_id: existing.id, checked_in_at: existing.checkedInAt, created: false, participant: existing.participant, session: { id: sessionId, title: template.data.sessionTitle } },
+            });
+          } catch {
+            // Preserve the RPC's roster error when the diagnostic lookup is unavailable.
           }
         }
-        if (Object.keys(errors).length) return res.status(400).json({ message: 'Complete the required walk-in details.', fields: errors });
+        const status = /^PT400$/.test(error.code || '') ? 400 : /^PT404$/.test(error.code || '') ? 404 : /^PT409$/.test(error.code || '') ? 409 : /^PT410$/.test(error.code || '') ? 410 : 503;
+        return res.status(status).json({ message: error.code === 'PT409' && /already checked|duplicate/i.test(error.message)
+          ? 'You have already checked in to this session.' : error.message || 'Unable to save attendance.' });
       }
-      const saved = await saveEventCheckIn({
-        eventId,
-        sessionId,
-        identity: { kind: 'email', value: email },
-        answers: attendanceAnswers,
-      });
-      return res.status(saved.existing ? 200 : 201).json({
-        message: saved.existing ? 'Attendance was already recorded for this session.' : 'Attendance recorded successfully.',
-        data: { checkin_id: saved.id, checked_in_at: saved.checkedInAt },
-      });
+      const result: any = Array.isArray(data) ? data[0] : data;
+      return res.status(result?.created === false ? 200 : 201).json({ message: 'Attendance recorded successfully.', data: {
+        checkin_id: result?.checkin_id, checked_in_at: result?.checked_in_at, created: result?.created !== false,
+        participant: { id: result?.participant_id }, session: { id: result?.session_id || sessionId, title: template.data.sessionTitle },
+      } });
+    } else if (mode === 'verified_email') {
+      const email = answerEmail || verifiedSession?.state.verifiedEmail || '';
+      if (!email) return res.status(400).json({ message: 'The attendance template must provide an email identity answer.' });
+      const pData: Record<string, unknown> = { email: email.trim() };
+      if (Object.keys(rpcAnswers).length) pData.answers = rpcAnswers;
+      const rpcName = eventId === 'dd191aad-6220-4683-96e0-c82e051acb9c'
+        ? 'submit_summit_session_attendance'
+        : Object.keys(rpcAnswers).length ? 'submit_scheduled_attendance' : 'submit_scheduled_event';
+      const args = rpcName === 'submit_scheduled_event'
+        ? { p_event: eventId, p_action: 'attendance', p_session: sessionId, p_data: pData }
+        : { p_event: eventId, p_session: sessionId, p_data: pData };
+      const { data, error } = await attendanceSupabase.rpc(rpcName, args as any);
+      if (error) {
+        const status = /^PT400$/.test(error.code || '') ? 400 : /^PT404$/.test(error.code || '') ? 404 : /^PT409$/.test(error.code || '') ? 409 : /^PT410$/.test(error.code || '') ? 410 : 503;
+        return res.status(status).json({ message: error.code === 'PT409' && /already checked|duplicate/i.test(error.message)
+          ? 'You have already checked in to this session.' : error.message || 'Unable to save attendance.' });
+      }
+      const result: any = Array.isArray(data) ? data[0] : data;
+      return res.status(result?.created === false ? 200 : 201).json({ message: 'Attendance recorded successfully.', data: {
+        checkin_id: result?.checkin_id, checked_in_at: result?.checked_in_at, created: result?.created !== false,
+        participant: { id: result?.participant_id }, session: { id: result?.session_id || sessionId, title: template.data.sessionTitle },
+      } });
     } else return res.status(400).json({ message: 'The saved attendance template must include a student_number answer or use a verified email session.' });
   } catch (error) {
     const status = Number((error as any)?.status);
     if (status >= 400 && status <= 599) return res.status(status).json({ message: (error as Error).message });
-    console.error('Attendance database submission failed:', { code: (error as any)?.code, message: (error as Error)?.message });
+    console.error('Attendance database submission failed:', { code: (error as any)?.code || 'unknown' });
     return res.status(503).json({ message: 'Unable to save attendance to the database. Please try again.' });
   }
 };

@@ -112,6 +112,7 @@ function normalizeTemplate(rawValue: unknown) {
     title: root?.title,
     description: root?.description,
     identity: root?.identity ?? root?.check_in_identity,
+    registrationRequired: root?.registrationRequired ?? root?.registration_required,
     pages,
     requiredFields,
   };
@@ -147,6 +148,16 @@ export async function resolveAttendanceForm(sessionId: string, expectedEventId?:
   const eventId = String(schedule.event_id || '');
   if (!eventId || (expectedEventId && eventId !== expectedEventId)) {
     throw Object.assign(new Error('This session does not belong to the event in this link.'), { status: 404 });
+  }
+  const { data: currentEvent, error: currentEventError } = await attendanceSupabase.from('events').select('*').eq('id', eventId).maybeSingle();
+  if (currentEventError) throw Object.assign(new Error('Unable to load this event from the schedule database.'), { status: 503 });
+  if (!currentEvent || currentEvent.event_mode !== 'scheduled' || currentEvent.lifecycle === 'draft') {
+    throw Object.assign(new Error('This attendance form is unavailable.'), { status: 404 });
+  }
+  if (currentEvent.lifecycle === 'archived') throw Object.assign(new Error('This event is closed.'), { status: 410 });
+  if (schedule.attendance_template === null || schedule.attendance_template === undefined || schedule.attendance_template === ''
+    || !attendanceUrlReferencesSession(schedule.attendance_url, sessionId)) {
+    throw Object.assign(new Error('This attendance form is unavailable.'), { status: 404 });
   }
   if (schedule.attendance_open_override === false) {
     throw Object.assign(new Error('Check-in is closed for this session.'), { status: 410 });
@@ -192,6 +203,7 @@ export async function resolveAttendanceForm(sessionId: string, expectedEventId?:
       pages: template.pages,
       requiredFields: template.requiredFields,
       walkinsOpenAt: schedule.walkins_open_at ?? null,
+      registrationRequired: template.registrationRequired ?? schedule.registration_required ?? false,
     },
   };
 }

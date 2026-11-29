@@ -132,9 +132,10 @@ export interface AttendanceFormResponse {
 
 export interface AttendanceSubmissionPayload {
   session_id: string;
-  checkin_mode?: 'student-checkin';
+  checkin_mode?: 'student-checkin' | 'walk-in';
   identity_mode?: 'student_number' | 'verified_email';
   student_number?: string;
+  email?: string;
   full_name?: string;
   role_id?: string;
   metadata?: Record<string, unknown>;

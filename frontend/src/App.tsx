@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, useParams } from 'react-router-dom';
 import MainLayout from './layouts/MainLayout';
-import SurveyPage from './pages/SurveyPage';
 import EvaluationPage from './pages/EvaluationPage';
 import NotFound from './pages/NotFound';
 import InvalidLink from './pages/error/InvalidLink';
@@ -35,7 +34,7 @@ export const RegistrationRouter: React.FC<{ subType?: string }> = ({ subType }) 
 
 interface TokenGuardProps {
   children: React.ReactElement;
-  requiredType: 'REGISTRATION' | 'SURVEY';
+  requiredType: 'REGISTRATION';
 }
 
 const TokenGuard: React.FC<TokenGuardProps> = ({ children, requiredType }) => {
@@ -94,13 +93,6 @@ function App() {
           <Route path="/register/:token" element={
             <TokenGuard requiredType="REGISTRATION">
               <RegistrationRouter />
-            </TokenGuard>
-          } />
-
-          {/* Protected Survey */}
-          <Route path="/survey/:token" element={
-            <TokenGuard requiredType="SURVEY">
-              <SurveyPage />
             </TokenGuard>
           } />
 
