@@ -1,4 +1,5 @@
 import { supabase } from '../supabase/client.js';
+import { attendanceSupabase } from '../supabase/attendanceClient.js';
 
 type JsonRecord = Record<string, any>;
 
@@ -67,6 +68,31 @@ function sessionKey(row: JsonRecord): string {
 }
 
 export async function resolveEvaluationTemplate(eventId: string, options: { sessionId?: string; legacySession?: string } = {}) {
+  if (options.sessionId) {
+    const { data: session, error } = await attendanceSupabase.from('event_schedule')
+      .select('id,event_id,title,feedback_url,feedback_template,event:events(id,name,event_mode,lifecycle)')
+      .eq('id', options.sessionId).eq('event_id', eventId).maybeSingle();
+    if (error) throw Object.assign(new Error('Evaluation session could not be loaded.'), { status: 503 });
+    const event = asRecord(session?.event);
+    if (!session || !event) {
+      throw Object.assign(new Error('Evaluation session was not found.'), { status: 404 });
+    }
+    if (event.lifecycle === 'archived') throw Object.assign(new Error('Evaluation is closed for this session.'), { status: 410 });
+    if (event.event_mode !== 'scheduled' || event.lifecycle === 'draft') throw Object.assign(new Error('Evaluation session was not found.'), { status: 404 });
+    if (session.feedback_template == null) throw Object.assign(new Error('No evaluation template was found for this session.'), { status: 404 });
+    const row: JsonRecord = { ...asRecord(session.feedback_template), id: session.id, session_id: session.id };
+    const { root, pages } = normalizePages(session.feedback_template, row);
+    if (!pages.length) throw Object.assign(new Error('The evaluation template has no supported pages.'), { status: 404 });
+    return {
+      ...root,
+      id: String(session.id), eventId: String(session.event_id), event_id: String(session.event_id),
+      eventName: String(event.name || ''), eventMode: String(event.event_mode || ''), lifecycle: String(event.lifecycle || ''),
+      sessionId: String(session.id), sessionTitle: String(session.title || ''),
+      feedback_url: session.feedback_url, title: String(root.title ?? 'Session feedback'),
+      description: root.description, pages, open: true, is_active: true,
+    };
+  }
+
   const { data: rows, error } = await supabase
     .from('evaluation_templates')
     .select('*')

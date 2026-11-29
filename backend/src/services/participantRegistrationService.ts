@@ -10,10 +10,52 @@ export interface ParticipantRegistrationInput {
   capacity?: number | null;
 }
 
+export const normalizeParticipantStudentNumber = (value: unknown) => String(value ?? '').trim().toUpperCase().replace(/[\s-]+/g, '');
+
+export async function findEventParticipantDuplicate(input: { eventId: string; studentNumber?: string; email?: string }) {
+  if (input.studentNumber?.trim()) {
+    const studentNumber = normalizeParticipantStudentNumber(input.studentNumber);
+    for (let offset = 0; ; offset += 1000) {
+      const { data, error } = await attendanceSupabase.from('event_participants')
+        .select('metadata').eq('event_id', input.eventId).not('metadata->>student_number', 'is', 'null')
+        .order('id', { ascending: true }).range(offset, offset + 999);
+      if (error) throw error;
+      const rows = data || [];
+      if (rows.some((participant: any) => normalizeParticipantStudentNumber(participant.metadata?.student_number) === studentNumber)) {
+        return { exists: true, matchedBy: 'student_number' as const };
+      }
+      if (rows.length < 1000) break;
+    }
+  }
+  if (input.email?.trim()) {
+    const email = input.email.trim().toLowerCase();
+    const { data, error } = await attendanceSupabase.from('event_participants')
+      .select('id').eq('event_id', input.eventId).ilike('email', email).limit(1).maybeSingle();
+    if (error) throw error;
+    if (data) return { exists: true, matchedBy: 'email' as const };
+  }
+  return { exists: false as const };
+}
+
 /** Persists a public pre-registration in the ZapRoll event_participants table. */
 export async function saveEventParticipant(input: ParticipantRegistrationInput) {
   if (!String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim()) {
     throw Object.assign(new Error('Registration database is not configured. Set SUPABASE_SERVICE_ROLE_KEY.'), { status: 503 });
+  }
+
+  const { data: role, error: roleError } = await attendanceSupabase.from('event_roles')
+    .select('name').eq('id', input.roleId).maybeSingle();
+  if (roleError) throw roleError;
+  const isStudent = /student/i.test(String(role?.name || ''));
+  const studentNumber = String(input.metadata?.student_number ?? '').trim();
+  const duplicate = await findEventParticipantDuplicate({
+    eventId: input.eventId,
+    ...(isStudent && studentNumber ? { studentNumber } : { email: input.email }),
+  });
+  if (duplicate.exists) {
+    throw Object.assign(new Error(duplicate.matchedBy === 'student_number'
+      ? 'This student ID is already registered for this event.'
+      : 'This email is already registered for this event.'), { status: 409 });
   }
 
   const { data: existing, error: lookupError } = await attendanceSupabase
@@ -46,6 +88,11 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
       .eq('id', existing.id)
       .select('id')
       .single();
+    if (error?.code === '23505') {
+      throw Object.assign(new Error(isStudent
+        ? 'This student ID is already registered for this event.'
+        : 'This email is already registered for this event.'), { status: 409 });
+    }
     if (error) throw error;
     return { id: String(data.id), created: false };
   }
@@ -67,6 +114,11 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
     .insert(row)
     .select('id')
     .single();
+  if (error?.code === '23505') {
+    throw Object.assign(new Error(isStudent
+      ? 'This student ID is already registered for this event.'
+      : 'This email is already registered for this event.'), { status: 409 });
+  }
   if (error) throw error;
   return { id: String(data.id), created: true };
 }

@@ -19,10 +19,45 @@ const asRecord = (value: unknown): Record<string, any> | null => {
   return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, any> : null;
 };
 
+export const checkEventParticipantDuplicate = async (eventId: string, identity: { studentNumber?: string; email?: string }) => {
+  const response = await axios.get<{ exists: boolean; matchedBy?: 'student_number' | 'email'; message?: string }>(
+    `${API_URL}/event-workspace/${encodeURIComponent(eventId)}/participants/check-duplicate`,
+    { params: identity },
+  );
+  return response.data;
+};
+
+export interface AttendanceCheckInResponse {
+  data: {
+    checkin_id: string;
+    checked_in_at: string;
+    created: boolean;
+    participant?: { id?: string; full_name?: string };
+    session?: { id: string; title?: string };
+  };
+  message?: string;
+}
+
+export interface WalkInEventFormResponse {
+  data: {
+    event: { id: string; name?: string; event_mode?: string; lifecycle?: string; timezone?: string; walkin_open?: boolean };
+    roles: Array<{ id: string; name: string; required_fields?: unknown; registration_capacity?: number }>;
+    sessions: Array<{ id: string; title?: string; venue?: string | null; starts_at?: string; ends_at?: string; capacity?: number; checkedIn?: number; remainingSeats?: number | null; full?: boolean }>;
+  };
+}
+
 export const fetchAttendanceForm = async (sessionId: string) => {
   const response = await axios.get<AttendanceFormResponse>(
     `${API_URL}/event-workspace/forms/${encodeURIComponent(sessionId)}`,
-    { params: { type: 'attendance' } },
+    { params: { type: 'attendance' }, headers: { 'Cache-Control': 'no-cache' } },
+  );
+  return response.data;
+};
+
+export const fetchWalkInEventForm = async (eventId: string) => {
+  const response = await axios.get<WalkInEventFormResponse>(
+    `${API_URL}/event-workspace/forms/${encodeURIComponent(eventId)}`,
+    { params: { type: 'walk-in' }, headers: { 'Cache-Control': 'no-cache' } },
   );
   return response.data;
 };
@@ -69,13 +104,7 @@ export const fetchEvaluationWorkspaceForm = async (sessionId: string) => {
   return { ...envelope, data };
 };
 
-export const requestEvaluationEmailCode = async (eventId: string, sessionId: string, email: string) => {
-  const response = await axios.post(`${API_URL}/event-workspace/${encodeURIComponent(eventId)}/email-verification/request`,
-    { email, evaluation_session_id: sessionId }, { withCredentials: true });
-  return response.data;
-};
-
-export const submitEvaluationFeedback = async (eventId: string, payload: { session_id: string; answers: Record<string, unknown> }) => {
+export const submitEvaluationFeedback = async (eventId: string, payload: { session_id: string; email: string; answers: Record<string, unknown> }) => {
   const response = await axios.post(`${API_URL}/event-workspace/${encodeURIComponent(eventId)}/submissions/feedback`, payload, { withCredentials: true });
   return { status: response.status, body: response.data };
 };
@@ -94,26 +123,8 @@ export const fetchAttendanceEventConfig = async (eventId: string) => {
   return { ...envelope, data: { ...data, ...(event ? { event } : {}), roles, sessions } } as EventWorkspaceConfigResponse;
 };
 
-export const requestAttendanceEmailCode = async (eventId: string, sessionId: string, email: string) => {
-  const response = await axios.post(
-    `${API_URL}/event-workspace/${encodeURIComponent(eventId)}/email-verification/request`,
-    { email, attendance_session_id: sessionId },
-    { withCredentials: true },
-  );
-  return response.data;
-};
-
-export const verifyAttendanceEmailCode = async (eventId: string, code: string) => {
-  const response = await axios.post<{ verified: boolean; email: string }>(
-    `${API_URL}/event-workspace/${encodeURIComponent(eventId)}/email-verification/verify`,
-    { code },
-    { withCredentials: true },
-  );
-  return response.data;
-};
-
 export const submitAttendanceCheckIn = async (eventId: string, payload: AttendanceSubmissionPayload) => {
-  const response = await axios.post(
+  const response = await axios.post<AttendanceCheckInResponse>(
     `${API_URL}/event-workspace/${encodeURIComponent(eventId)}/submissions/attendance`,
     payload,
     { withCredentials: true },
@@ -206,7 +217,6 @@ export const fetchRolePreRegistrationForm = async (roleId: string) => {
       statements: question?.statements ?? question?.rows,
     })),
   }));
-  const role = asRecord(source.role) || asRecord(source.event_role) || {};
   const eventData = asRecord(source.data) || {};
   return {
     ...envelope,
@@ -217,27 +227,9 @@ export const fetchRolePreRegistrationForm = async (roleId: string) => {
       title: source?.title ?? template?.title,
       description: source?.description ?? template?.description,
       pages: normalizedPages,
-      requiredFields: source.requiredFields ?? source.required_fields ?? eventData.requiredFields ?? eventData.required_fields ?? role.required_fields ?? template?.requiredFields ?? template?.required_fields ?? [],
+      requiredFields: source.requiredFields ?? source.required_fields ?? eventData.requiredFields ?? eventData.required_fields ?? template?.requiredFields ?? template?.required_fields ?? [],
     },
   } as EventWorkspaceRoleFormResponse;
-};
-
-export const requestRegistrationEmailCode = async (eventId: string, email: string) => {
-  const response = await axios.post(
-    `${API_URL}/event-workspace/${encodeURIComponent(eventId)}/email-verification/request`,
-    { email },
-    { withCredentials: true },
-  );
-  return response.data;
-};
-
-export const verifyRegistrationEmailCode = async (eventId: string, code: string) => {
-  const response = await axios.post<{ verified: boolean; email: string }>(
-    `${API_URL}/event-workspace/${encodeURIComponent(eventId)}/email-verification/verify`,
-    { code },
-    { withCredentials: true },
-  );
-  return response.data;
 };
 
 export const submitEventPreRegistration = async (eventId: string, payload: PreRegistrationPayload) => {
