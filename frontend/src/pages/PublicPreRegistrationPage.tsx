@@ -22,6 +22,31 @@ type PageStatus = 'loading' | 'ready' | 'closed' | 'unavailable';
 
 const isEmpty = (value: unknown) => value === undefined || value === null || (typeof value === 'string' && value.trim() === '') || (Array.isArray(value) && value.length === 0);
 
+const questionValueSignature = (question: EventWorkspaceQuestion) => {
+  const type = String(question.type || '').trim().toLowerCase();
+  const label = normalizedChoice(question.label || '').replace(/\*/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  return label ? `${type}:${label}` : '';
+};
+
+function preserveAnswersAcrossTemplates(
+  previous: EventWorkspaceRoleFormResponse['data'],
+  next: EventWorkspaceRoleFormResponse['data'],
+  getValue: (name: string) => unknown,
+  setValue: (name: string, value: unknown) => void,
+) {
+  const previousQuestions = (previous.pages || []).flatMap(page => page.questions || []);
+  const nextQuestions = (next.pages || []).flatMap(page => page.questions || []);
+  for (const nextQuestion of nextQuestions) {
+    const signature = questionValueSignature(nextQuestion);
+    if (!signature) continue;
+    const previousQuestion = previousQuestions.find(question => question.id !== nextQuestion.id
+      && questionValueSignature(question) === signature);
+    if (!previousQuestion) continue;
+    const previousValue = getValue(previousQuestion.id);
+    if (previousValue !== undefined) setValue(nextQuestion.id, previousValue);
+  }
+}
+
 const canonicalConsent = (question: EventWorkspaceQuestion | undefined, answer: unknown): 'agree' | 'decline' | '' => {
   const raw = normalizedChoice(answer);
   if (raw === 'agree' || raw === 'decline') return raw;
@@ -41,8 +66,6 @@ const PublicPreRegistrationPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const [status, setStatus] = useState<PageStatus>('loading');
   const [eventConfig, setEventConfig] = useState<EventWorkspaceConfigResponse['data'] | null>(null);
-  const [selectedRoleId, setSelectedRoleId] = useState('');
-  const [selectedCategoryValue, setSelectedCategoryValue] = useState('');
   const [roleForm, setRoleForm] = useState<EventWorkspaceRoleFormResponse['data'] | null>(null);
   const [roleFormLoading, setRoleFormLoading] = useState(false);
   const [roleError, setRoleError] = useState('');
@@ -53,15 +76,15 @@ const PublicPreRegistrationPage: React.FC = () => {
   const [duplicateCheck, setDuplicateCheck] = useState<{ value: string; exists: boolean; checking: boolean; message: string }>({ value: '', exists: false, checking: false, message: '' });
   const duplicateRequest = useRef(0);
   const submissionLock = useRef(false);
-  const methods = useForm<AnswerValues>({ mode: 'onChange', shouldUnregister: true });
+  // Keep values for fields temporarily unmounted by role-template changes,
+  // conditional visibility, or "Other" subfields.
+  const methods = useForm<AnswerValues>({ mode: 'onChange', shouldUnregister: false });
   const { handleSubmit, reset } = methods;
 
   useEffect(() => {
     let active = true;
     setStatus('loading');
     setEventConfig(null);
-    setSelectedRoleId('');
-    setSelectedCategoryValue('');
     setRoleForm(null);
     reset({});
     if (searchParams.get('type') !== 'pre-registration') {
@@ -97,16 +120,15 @@ const PublicPreRegistrationPage: React.FC = () => {
     if (Array.isArray(configured) && configured.length) return configured;
     return (eventConfig?.roles || []).map(role => ({ value: role.name, label: role.name, roleId: role.id, hasOther: String(role.name).trim().toLowerCase() === 'other' }));
   }, [eventConfig]);
-  const selectedCategory = participantCategories.find(category => category.value === selectedCategoryValue);
 
   useEffect(() => {
     let active = true;
-    if (!selectedRoleId) {
+    if (!eventConfig) {
       setRoleForm(null);
-      setRoleError('');
       return () => { active = false; };
     }
     setRoleForm(null);
+    setRoleError('');
     if (eventConfig?.form) {
       const form = eventConfig.form as any;
       if (form.eventId && form.eventId !== eventId) {
@@ -114,37 +136,70 @@ const PublicPreRegistrationPage: React.FC = () => {
       } else if (!Array.isArray(form.pages)) {
         setRoleError('The event configuration contains an unsupported registration form.');
       } else {
-        setRoleForm({ ...form, eventId: form.eventId || eventId, roleId: form.roleId || selectedRoleId });
+        setRoleForm({ ...form, eventId: form.eventId || eventId, roleId: form.roleId || '' });
       }
       setRoleFormLoading(false);
       return () => { active = false; };
     }
     setRoleFormLoading(true);
     setRoleError('');
-    fetchRolePreRegistrationForm(selectedRoleId).then(response => {
+    const formId = eventConfig.roles.length === 1 ? eventConfig.roles[0].id : eventId;
+    fetchRolePreRegistrationForm(formId).then(response => {
       if (!active) return;
-      if (response.data?.eventId !== eventId || response.data?.roleId !== selectedRoleId) {
-        setRoleError('This participant category form does not match the selected event.');
+      if (response.data?.eventId !== eventId) {
+        setRoleError('The registration form does not match this event.');
         return;
       }
       setRoleForm(response.data);
     }).catch(error => {
       if (!active) return;
       if (error.response?.status === 410) setStatus('closed');
-      else if (error.response?.status === 404) setRoleError('A form is not available for this participant category.');
-      else setRoleError(error.response?.data?.message || 'Unable to load this participant category form.');
+      else if (error.response?.status === 404) setRoleError('A registration form is not available for this event.');
+      else setRoleError(error.response?.data?.message || 'Unable to load the registration form.');
     }).finally(() => { if (active) setRoleFormLoading(false); });
     return () => { active = false; };
-  }, [eventId, selectedRoleId, eventConfig]);
+  }, [eventId, eventConfig]);
 
-  const selectedRole = useMemo(
-    () => eventConfig?.roles.find((role: EventWorkspaceRole) => role.id === selectedRoleId) || null,
-    [eventConfig, selectedRoleId],
-  );
   const questions = useMemo(
     () => (roleForm?.pages || []).flatMap(page => page.questions || []),
     [roleForm],
   );
+  const answers = methods.watch();
+  const categoryQuestion = questions.find(question => /^(participant_category|category)$/i.test(question.id)
+    || /participant category/i.test(`${question.label || ''}`));
+  const roleQuestion = questions.find(question => /^(role_id|participant_role|role)$/i.test(question.id)
+    || /participant role/i.test(`${question.label || ''}`));
+  const categoryAnswer = String((categoryQuestion && answers[categoryQuestion.id]) ?? '');
+  const roleAnswer = String((roleQuestion && answers[roleQuestion.id]) ?? '');
+  const selectedCategory = participantCategories.find(category => category.value.toLowerCase() === categoryAnswer.toLowerCase()
+    || String(category.label || '').toLowerCase() === categoryAnswer.toLowerCase());
+  const roles = eventConfig?.roles || [];
+  const answeredRole = roles.find(role => role.id === roleAnswer || role.name.toLowerCase() === roleAnswer.toLowerCase());
+  const categoryRole = roles.find(role => role.id === categoryAnswer || role.name.toLowerCase() === categoryAnswer.toLowerCase());
+  const roleIdFromForm = roles.some(role => role.id === roleForm?.roleId) ? roleForm?.roleId : '';
+  const selectedRoleId = selectedCategory?.roleId || answeredRole?.id || categoryRole?.id || roleIdFromForm || (roles.length === 1 ? roles[0].id : '');
+  const selectedRole = roles.find((role: EventWorkspaceRole) => role.id === selectedRoleId) || null;
+  useEffect(() => {
+    if (!roleForm || roles.length < 2 || !selectedRoleId || roleForm.roleId === selectedRoleId) return;
+    let active = true;
+    setRoleFormLoading(true);
+    setRoleError('');
+    fetchRolePreRegistrationForm(selectedRoleId).then(response => {
+      if (!active) return;
+      if (response.data?.eventId !== eventId || response.data?.roleId !== selectedRoleId) {
+        setRoleError('The selected participant category form does not match this event.');
+        return;
+      }
+      preserveAnswersAcrossTemplates(roleForm, response.data, methods.getValues, (name, value) => {
+        methods.setValue(name, value, { shouldDirty: false, shouldTouch: false, shouldValidate: false });
+      });
+      setRoleForm(response.data);
+    }).catch(error => {
+      if (!active) return;
+      setRoleError(error.response?.data?.message || 'Unable to load this participant category form.');
+    }).finally(() => { if (active) setRoleFormLoading(false); });
+    return () => { active = false; };
+  }, [eventId, methods.getValues, methods.setValue, roleForm, roles.length, selectedRoleId]);
   const isStudentCategory = /student/i.test(String(selectedRole?.name || selectedCategory?.label || selectedCategory?.value || ''));
   const studentNumberQuestion = questions.find(question => /student.?number/i.test(`${question.id} ${question.label}`));
   const duplicateByStudentNumber = isStudentCategory && Boolean(studentNumberQuestion);
@@ -192,7 +247,7 @@ const PublicPreRegistrationPage: React.FC = () => {
     setSubmissionFields({});
     const fullName = String(answersData.full_name || '').trim();
     const email = String(answersData.email || '').trim().toLowerCase();
-    if (!selectedRole || !selectedCategory || !roleForm) { setSubmissionError('Select a participant category and wait for its form to load.'); submissionLock.current = false; return; }
+    if (!selectedRole || !roleForm) { setSubmissionError('The registration template must identify a participant category.'); submissionLock.current = false; return; }
     const submittedDuplicateValue = String(answersData[duplicateFieldId] || '').trim();
     if (duplicateCheck.exists && duplicateCheck.value.toLowerCase() === submittedDuplicateValue.toLowerCase()) {
       setSubmissionError(duplicateCheck.message); submissionLock.current = false; return;
@@ -205,9 +260,22 @@ const PublicPreRegistrationPage: React.FC = () => {
       const metadata: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(answersData)) {
         if (['full_name', 'email', 'role_id'].includes(key) || isEmpty(value)) continue;
+        const question = questions.find(item => item.id === key);
+        const otherParent = key.endsWith('_other') ? questions.find(item => `${item.id}_other` === key) : undefined;
+        if (!question && !otherParent) continue;
+        const owningQuestion = question || otherParent;
+        const condition = owningQuestion?.showIf ?? (owningQuestion as any)?.show_if;
+        if (condition && answersData[String(condition.questionId ?? condition.question_id ?? '')] !== (condition.equals ?? condition.value)) continue;
+        if (otherParent) {
+          const choice = answersData[otherParent.id];
+          const selectedOther = Array.isArray(choice)
+            ? choice.some(item => String(item).trim().toLowerCase() === 'other')
+            : String(choice || '').trim().toLowerCase() === 'other';
+          if (!selectedOther) continue;
+        }
         metadata[key] = /^(student_number|.*(?:contact|phone|mobile|telephone).*)$/i.test(key) ? String(value) : value;
       }
-      metadata.participant_category = selectedCategory.value;
+      metadata.participant_category = selectedCategory?.value || categoryAnswer || selectedRole.name;
       if (studentNumberQuestion?.id && !isEmpty(answersData[studentNumberQuestion.id])) {
         metadata.student_number = String(answersData[studentNumberQuestion.id]).trim();
       }
@@ -239,43 +307,25 @@ const PublicPreRegistrationPage: React.FC = () => {
   if (submissionResult) return <div className="glass-card p-6" role="status"><h1 className="text-xl font-bold text-white">{submissionResult.existing ? 'Registration already received' : 'Registration confirmed'}</h1><p className="mt-2 text-app-text-secondary">{submissionResult.existing ? 'Your existing registration is confirmed.' : 'Your pre-registration has been received.'}</p>{submissionResult.registrationId && <p className="mt-2 text-sm text-app-text-muted">Registration ID: {submissionResult.registrationId}</p>}</div>;
 
   return <main className="max-w-3xl mx-auto glass-card p-5 md:p-8">
-    <h1 className="text-2xl font-bold text-white">{eventConfig?.event.name || 'Event pre-registration'}</h1>
     {submissionError && <div role="alert" className="mt-5 rounded-lg border border-app-danger/30 bg-app-danger/10 p-3 text-sm text-app-danger">{submissionError}</div>}
     <FormProvider {...methods}>
       <form className="mt-6 space-y-6" onSubmit={handleSubmit(submit)} onBlurCapture={event => {
         const fieldId = event.target.getAttribute('name') || '';
         if (fieldId === duplicateFieldId) void checkDuplicateNow(String(methods.getValues(fieldId) || ''), duplicateByStudentNumber);
       }} noValidate>
-        <label className="block space-y-2 text-sm font-semibold text-white">Participant category *
-          <select value={selectedCategoryValue} onChange={event => {
-            const category = participantCategories.find(item => item.value === event.target.value);
-            const currentAnswers = methods.getValues();
-            setSelectedCategoryValue(event.target.value);
-            setSelectedRoleId(category?.roleId || '');
-            duplicateRequest.current += 1;
-            setDuplicateCheck({ value: '', exists: false, checking: false, message: '' });
-            reset({ full_name: currentAnswers.full_name, email: currentAnswers.email });
-            setSubmissionFields({});
-          }} required className="w-full glass-input px-3.5 py-2.5 text-sm">
-            <option value="">Select a participant category</option>
-            {participantCategories.map((category, index) => <option key={`${category.roleId}-${category.value}-${index}`} value={category.value}>{category.label || category.value}</option>)}
-          </select>
-        </label>
-
         {roleFormLoading && <p role="status" className="text-sm text-app-text-secondary">Loading category questions…</p>}
         {roleError && <p role="alert" className="text-sm text-app-danger">{roleError}</p>}
         {roleForm && <div className="space-y-6">
-          {roleForm.title && roleForm.title !== roleForm.pages[0]?.title && <h2 className="text-xl font-semibold text-white">{roleForm.title}</h2>}
           {roleForm.description && roleForm.description !== roleForm.pages[0]?.description && <p className="text-sm text-app-text-secondary">{roleForm.description}</p>}
           {roleForm.pages.map((page, index) => <section key={page.id || `${page.title}-${index}`} className="space-y-5">
             {page.title && <h2 className="text-xl font-semibold text-white">{page.title}</h2>}
             {page.description && <p className="text-sm text-app-text-secondary">{page.description}</p>}
-            {(page.questions || []).filter(question => question.id !== 'participant_category').map((question, questionIndex) => <div key={question.id || `${index}-${questionIndex}`}><DynamicQuestionRenderer question={{ ...question, required: questionRequired(question) }} />{question.id === duplicateFieldId && duplicateCheck.exists && duplicateCheck.value.toLowerCase() === watchedDuplicateValue.toLowerCase() && <p role="alert" className="mt-1 text-xs text-app-danger">{duplicateCheck.message}</p>}</div>)}
+            {(page.questions || []).map((question, questionIndex) => <div key={question.id || `${index}-${questionIndex}`}><DynamicQuestionRenderer question={{ ...question, required: questionRequired(question) }} />{question.id === duplicateFieldId && duplicateCheck.exists && duplicateCheck.value.toLowerCase() === watchedDuplicateValue.toLowerCase() && <p role="alert" className="mt-1 text-xs text-app-danger">{duplicateCheck.message}</p>}</div>)}
           </section>)}
         </div>}
 
         {submissionFields && Object.entries(submissionFields).filter(([key]) => !questions.some(question => question.id === key) && key !== 'full_name' && key !== 'email' && key !== 'role_id').map(([key, message]) => <p key={key} role="alert" className="text-xs text-app-danger">{message}</p>)}
-        <LoadingButton type="submit" isLoading={submissionBusy} disabled={!selectedRoleId || !selectedCategory || !roleForm || duplicateCheck.checking || duplicateCheck.exists} loadingText="Submitting registration…">Submit pre-registration</LoadingButton>
+        <LoadingButton type="submit" isLoading={submissionBusy} disabled={!selectedRoleId || !roleForm || roleFormLoading || duplicateCheck.checking || duplicateCheck.exists} loadingText="Submitting registration…">Submit pre-registration</LoadingButton>
       </form>
     </FormProvider>
   </main>;
