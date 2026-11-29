@@ -557,9 +557,9 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
       data: { registration_id: saved.id, created: saved.created },
     });
   } catch (error) {
-    const status = Number((error as any)?.status);
-    if (status === 409 || status === 503) return res.status(status).json({ message: (error as Error).message });
     const databaseError = error as any;
+    const status = Number(databaseError?.status);
+    if ((status === 400 && !databaseError?.code) || status === 409 || status === 503) return res.status(status).json({ message: (error as Error).message });
     const requiredColumn = databaseError?.code === '23502'
       ? String(databaseError?.message || '').match(/null value in column "([^"]+)"/)?.[1]
       : undefined;
@@ -573,6 +573,7 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
     }
     // Supabase errors can include the full rejected row; log only safe diagnostics.
     console.error('Pre-registration database submission failed:', {
+      operation: databaseError?.operation || 'participant registration service',
       code: databaseError?.code,
       message: databaseError?.message,
     });
