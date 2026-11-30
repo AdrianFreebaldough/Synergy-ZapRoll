@@ -6,6 +6,7 @@ import { findExistingStudentCheckIn } from '../services/attendanceCheckInService
 import { findEventParticipantDuplicate, normalizeParticipantStudentNumber, saveEventParticipant } from '../services/participantRegistrationService.js';
 import { ensureSelectedSessionRegistration } from '../services/sessionRegistrationService.js';
 import { resolveEvaluationTemplate } from '../services/evaluationTemplateService.js';
+import { sendParticipantRegistrationConfirmation } from '../services/registrationEmailService.js';
 import { attendanceSupabase } from '../supabase/attendanceClient.js';
 
 const SESSION_COOKIE = 'ccs_pre_reg_session';
@@ -210,7 +211,16 @@ function flattenRegistrationQuestions(items: unknown[], pageIndex: number, path 
   });
 }
 
+function isOpeningSessionsGroupChoice(value: unknown) {
+  const label = normalized(value).replace(/[^a-z0-9]+/g, ' ').trim();
+  return label.includes('opening sessions') && label.includes('morning') && label.includes('afternoon');
+}
+
 function sessionChoiceForSchedule(choice: any, schedules: any[]) {
+  const initialLabel = typeof choice === 'string' || typeof choice === 'number'
+    ? String(choice)
+    : choice?.label ?? choice?.name ?? choice?.title ?? choice?.value ?? '';
+  if (isOpeningSessionsGroupChoice(initialLabel)) return null;
   const identity = String(typeof choice === 'string' || typeof choice === 'number'
     ? choice
     : choice?.session_id ?? choice?.sessionId ?? choice?.id ?? choice?.value ?? '').trim();
@@ -268,7 +278,8 @@ async function resolveEventSessionChoices(eventId: string, source: unknown) {
 }
 
 async function hydrateRegistrationSessionOptions(eventId: string, pages: any[], configuredChoices: unknown) {
-  const questions = collectQuestions(pages).filter(question => /^day_[123]_session_id$/i.test(String(question?.id || '')));
+  const questions = collectQuestions(pages).filter(question => /^day_[123]_session_id$/i.test(String(question?.id || ''))
+    || /^day_1_opening_sessions$/i.test(String(question?.id || '')));
   if (!questions.length) return pages;
   const { data: schedules, error } = await attendanceSupabase.from('event_schedule')
     .select('id,title,starts_at').eq('event_id', eventId).order('starts_at');
@@ -278,18 +289,20 @@ async function hydrateRegistrationSessionOptions(eventId: string, pages: any[], 
     const day = Number(String(question.id).match(/^day_(\d+)_/i)?.[1]);
     const dayChoices = choices.filter((choice: any) => Number(choice?.day) === day);
     const configuredOptions = Array.isArray(question.options) ? question.options : [];
-    const candidates = dayChoices.length ? dayChoices : configuredOptions;
+    const candidates = configuredOptions.length ? configuredOptions : dayChoices;
     const hydrate = (options: any[]) => options.map((candidate: any) => {
+      const label = String(typeof candidate === 'string' || typeof candidate === 'number'
+        ? candidate
+        : candidate?.label ?? candidate?.name ?? candidate?.title ?? candidate?.value ?? '');
+      if (isOpeningSessionsGroupChoice(label)) return { value: String(candidate?.value ?? label), label };
       const schedule = sessionChoiceForSchedule(candidate, schedules || []);
       return schedule ? {
         value: String(schedule.id),
-        label: String(typeof candidate === 'string' || typeof candidate === 'number'
-          ? candidate
-          : candidate?.label ?? candidate?.name ?? schedule.title ?? schedule.id),
+        label: String(typeof candidate === 'string' || typeof candidate === 'number' ? candidate : candidate?.label ?? candidate?.name ?? schedule.title ?? schedule.id),
       } : null;
     }).filter(Boolean);
     let hydrated = hydrate(candidates);
-    if (!hydrated.length && dayChoices.length && configuredOptions.length) hydrated = hydrate(configuredOptions);
+    if (!hydrated.length && dayChoices.length && configuredOptions.length) hydrated = hydrate(dayChoices);
     if (!hydrated.length) {
       for (const schedule of schedules || []) {
         if (new RegExp(`\\bday\\s*${day}\\b`, 'i').test(String(schedule.title || ''))) {
@@ -297,7 +310,7 @@ async function hydrateRegistrationSessionOptions(eventId: string, pages: any[], 
         }
       }
     }
-    question.options = hydrated;
+    question.options = [...new Map(hydrated.map((option: any) => [String(option.value), option])).values()];
   }
   return pages;
 }
@@ -550,7 +563,9 @@ function requiredFieldIds(value: unknown): string[] {
 function questionIsVisible(question: any, answers: Record<string, unknown>) {
   const condition = question?.showIf ?? question?.show_if;
   if (!condition) return true;
-  return answers[String(condition.questionId ?? condition.question_id ?? '')] === (condition.equals ?? condition.value);
+  const value = answers[String(condition.questionId ?? condition.question_id ?? '')];
+  const expected = condition.equals ?? condition.value;
+  return Array.isArray(value) ? value.some(item => String(item) === String(expected)) : String(value ?? '') === String(expected ?? '');
 }
 
 function questionRegex(question: any): RegExp | null {
@@ -566,6 +581,7 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
     ? { ...(sourceMetadata as Record<string, unknown>) }
     : {};
   const questions = collectQuestions(template.data.pages);
+  const openingGroupSelected = isOpeningSessionsGroupChoice(metadata.day_1_session_id);
   const studentNumberQuestion = questions.find(question => /student.?number/i.test(`${question?.id || ''} ${question?.label || ''}`));
   if (studentNumberQuestion?.id && !isEmpty(metadata[String(studentNumberQuestion.id)])) {
     metadata.student_number = String(metadata[String(studentNumberQuestion.id)]).trim();
@@ -587,28 +603,69 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
   for (const key of Object.keys(metadata)) {
     if (!allowedKeys.has(key)) delete metadata[key];
   }
+  for (const question of questions) {
+    if (question.id && !questionIsVisible(question, metadata)) {
+      delete metadata[String(question.id)];
+      delete metadata[`${question.id}_other`];
+      if (question === studentNumberQuestion) delete metadata.student_number;
+    }
+  }
 
   // Keep the current day_N_session_id fields and also populate the legacy
   // shape consumed by existing event_participants database validation/triggers.
   // Existing rows store these UUIDs in session_selections and their labels in
   // day_N_session_preference; omitting that shape makes a valid selection look
   // like no session was chosen at insert time.
-  const sessionSelections: Record<string, string> = {};
+  const sessionSelections: Record<string, string | string[]> = {};
+  const resolvedSessionIds: string[] = [];
+  const resolveChoiceIds = (question: any, raw: unknown) => {
+    const values = Array.isArray(raw) ? raw : [raw];
+    const resolved = values.map(value => {
+      const option = questionOptions(question).find(item => item.value === String(value)
+        || item.label.toLowerCase() === String(value).trim().toLowerCase());
+      const candidate = String(option?.value || value).trim();
+      return UUID_PATTERN.test(candidate) ? candidate : '';
+    });
+    return { ids: [...new Set(resolved.filter(Boolean))], valid: resolved.every(Boolean) };
+  };
   for (const day of [1, 2, 3]) {
     const key = `day_${day}_session_id`;
     const rawValue = metadata[key];
     if (isEmpty(rawValue)) continue;
     const question = questions.find(item => String(item.id || '').toLowerCase() === key);
-    const option = (question ? questionOptions(question) : []).find(item => item.value === String(rawValue)
-      || item.label.toLowerCase() === String(rawValue).trim().toLowerCase());
-    const sessionId = option?.value || String(rawValue);
-    sessionSelections[String(day)] = sessionId;
-    if (option?.label) metadata[`day_${day}_session_preference`] = option.label;
+    if (day === 1 && isOpeningSessionsGroupChoice(rawValue)) continue;
+    const resolved = resolveChoiceIds(question, rawValue);
+    const sessionIds = resolved.ids;
+    if (!resolved.valid) errors[key] = `Choose a listed session for Day ${day}.`;
+    if (sessionIds.length) {
+      sessionSelections[String(day)] = sessionIds.length === 1 ? sessionIds[0] : sessionIds;
+      resolvedSessionIds.push(...sessionIds);
+      const option = questionOptions(question).find(item => item.value === sessionIds[0]);
+      if (option?.label) metadata[`day_${day}_session_preference`] = option.label;
+    }
   }
+  const openingQuestion = questions.find(item => String(item.id || '').toLowerCase() === 'day_1_opening_sessions');
+  const openingSelection = metadata.day_1_opening_sessions;
+  if (openingQuestion && !isEmpty(openingSelection)) {
+    const resolved = resolveChoiceIds(openingQuestion, openingSelection);
+    const sessionIds = resolved.ids;
+    if (!resolved.valid) errors.day_1_opening_sessions = 'Choose one or more listed opening sessions.';
+    metadata.day_1_opening_sessions = sessionIds;
+    if (sessionIds.length) {
+      sessionSelections['1'] = sessionIds.length === 1 ? sessionIds[0] : sessionIds;
+      resolvedSessionIds.push(...sessionIds);
+      const labels = sessionIds.map(id => questionOptions(openingQuestion).find(option => option.value === id)?.label || id);
+      metadata.day_1_session_preference = labels.join('; ');
+    }
+  }
+  const uniqueSessionIds = [...new Set(resolvedSessionIds)];
+  if (uniqueSessionIds.length) metadata.session_ids = uniqueSessionIds;
   if (Object.keys(sessionSelections).length) metadata.session_selections = sessionSelections;
 
   for (const question of questions) {
-    if (question.id && question.required && String(question.type).toLowerCase() !== 'header' && questionIsVisible(question, metadata) && isEmpty(metadata[String(question.id)])) {
+    if (question.id && question.required && String(question.type).toLowerCase() !== 'header' && questionIsVisible(question, metadata)
+      && !(String(question.id).toLowerCase() === 'day_1_session_id' && openingGroupSelected)
+      && isEmpty(metadata[String(question.id)])) {
       errors[String(question.id)] = `${question.label || String(question.id)} is required.`;
     }
   }
@@ -619,6 +676,10 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
       if (!choicesForDay.length) continue;
       const key = `day_${day}_session_id`;
       const value = String(metadata[key] ?? '');
+      if (day === 1 && isOpeningSessionsGroupChoice(value)) {
+        if (!openingQuestion) errors[key] = 'Choose one or more opening sessions.';
+        continue;
+      }
       if (day < 3 && isEmpty(value)) errors[key] = `Choose a listed session for Day ${day}.`;
       else if (!isEmpty(value) && !choicesForDay.some(choice => String(choice.id) === value || String(choice.value) === value || String(choice.session_id) === value)) {
         errors[key] = `Choose a listed session for Day ${day}.`;
@@ -695,7 +756,8 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
     // Privacy consent is canonicalized to "agree"/"decline" above. Its configured
     // display labels (for example, "I agree") are not the canonical payload values,
     // so validate it through the consent policy below instead of ordinary choices.
-    if (id !== 'privacy_acknowledgment' && options.length && ['radio', 'choice', 'dropdown', 'select', 'checkbox'].includes(normalized(question.type))) {
+    if (id !== 'privacy_acknowledgment' && options.length && (['radio', 'choice', 'dropdown', 'select', 'checkbox'].includes(normalized(question.type))
+      || Boolean(question.allowMultiple ?? question.allow_multiple))) {
       const values = Array.isArray(metadata[id]) ? metadata[id].map(String) : [String(metadata[id])];
       if (values.some(value => !options.some(option => option.value === value || option.label === value))) {
         errors[id] = 'Select a valid option.';
@@ -714,6 +776,8 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
   } else if (privacyQuestion?.required && (privacy === 'decline' || privacy === 'i do not agree')) {
     errors.privacy_acknowledgment = 'You must agree to the privacy notice to complete registration.';
   }
+
+  if (openingGroupSelected) delete metadata.day_1_session_id;
 
   for (const [key, value] of Object.entries(metadata)) {
     if (/^(student_number|.*(?:contact|phone|mobile|telephone).*)$/i.test(key) && value !== undefined && value !== null) {
@@ -899,9 +963,17 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
         ? Number(selectedRole.registration_capacity)
         : null,
     });
+    const emailSent = await sendParticipantRegistrationConfirmation({
+        eventId,
+        fallbackEventName: String(event.name || ''),
+        email,
+        fullName,
+        roleCategory: String(metadata.participant_category || selectedRole.name),
+        metadata,
+      });
     return res.status(saved.created ? 201 : 200).json({
       message: saved.created ? 'Pre-registration received.' : 'This participant is already registered.',
-      data: { registration_id: saved.id, created: saved.created },
+      data: { registration_id: saved.id, created: saved.created, email_sent: emailSent },
     });
   } catch (error) {
     const databaseError = error as any;

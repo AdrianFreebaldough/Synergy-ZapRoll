@@ -10,244 +10,188 @@ interface SMTPAccount {
   blockedAt: number | null;
 }
 
-// 1. Initialize SMTP pool with primary and backup accounts
+export interface RegistrationEmailSession {
+  title: string;
+  date?: string;
+  time?: string;
+  venue?: string;
+  location?: string;
+}
+
+export interface RegistrationEmailDetails {
+  eventName?: string;
+  roleCategory?: string;
+  sessions?: RegistrationEmailSession[];
+}
+
+const sharedPassword = process.env.SMTP_PASS || '';
+const allowSharedPassword = String(process.env.SMTP_SHARED_PASSWORD || '').trim().toLowerCase() === 'true';
+const normalizePassword = (value: string | undefined) => String(value || '').replace(/\s+/g, '');
 const accountsConfig = [
-  {
-    email: process.env.SMTP_USER || 'qcusynergy2026@gmail.com',
-    pass: process.env.SMTP_PASS || 'urov dlgy ccbo piee'
-  },
-  {
-    email: process.env.SMTP_USER_BACKUP_1 || 'qcusynergy2026.2@gmail.com',
-    pass: process.env.SMTP_PASS_BACKUP_1 || 'fkaq ugkm svse rtxf'
-  },
-  {
-    email: process.env.SMTP_USER_BACKUP_2 || 'qcusynergy2026.3@gmail.com',
-    pass: process.env.SMTP_PASS_BACKUP_2 || 'odle ggdj qron wbiv'
-  },
-  {
-    email: process.env.SMTP_USER_BACKUP_3 || 'qcusynergy2026.4@gmail.com',
-    pass: process.env.SMTP_PASS_BACKUP_3 || 'gecl mmfl fwdo rnub'
-  }
-  // To add more backup accounts in the future, simply append them below!
+  { email: process.env.SMTP_USER || 'qcuzaproll@gmail.com', pass: normalizePassword(process.env.SMTP_PASS) },
+  { email: process.env.SMTP_USER_BACKUP_1 || 'qcuzaproll1@gmail.com', pass: normalizePassword(process.env.SMTP_PASS_BACKUP_1 || (allowSharedPassword ? sharedPassword : '')) },
+  { email: process.env.SMTP_USER_BACKUP_2 || 'qcuzaproll2@gmail.com', pass: normalizePassword(process.env.SMTP_PASS_BACKUP_2 || (allowSharedPassword ? sharedPassword : '')) },
+  { email: process.env.SMTP_USER_BACKUP_3 || 'qcuzaproll3@gmail.com', pass: normalizePassword(process.env.SMTP_PASS_BACKUP_3 || (allowSharedPassword ? sharedPassword : '')) },
 ];
 
 const smtpPool: SMTPAccount[] = accountsConfig
-  .filter(cfg => cfg.email && cfg.pass)
-  .map(cfg => {
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST || 'smtp.gmail.com',
-      port: parseInt(process.env.SMTP_PORT || '587'),
-      secure: false, 
-      auth: {
-        user: cfg.email,
-        pass: cfg.pass,
-      },
-    });
-
-    // Verify connections on startup
-    transporter.verify((error) => {
-      if (error) {
-        console.error(`❌ Mailer Connection Error for ${cfg.email}:`, error.message);
-      } else {
-        console.log(`✅ Mailer is ready to send emails using ${cfg.email}`);
-      }
-    });
-
+  .filter(account => account.email && account.pass)
+  .map(account => {
+    const port = Number.parseInt(process.env.SMTP_PORT || '587', 10);
     return {
-      email: cfg.email,
-      transporter,
+      email: account.email,
+      transporter: nodemailer.createTransport({
+        host: process.env.SMTP_HOST || 'smtp.gmail.com',
+        port,
+        secure: port === 465,
+        connectionTimeout: 8_000,
+        greetingTimeout: 8_000,
+        socketTimeout: 15_000,
+        auth: { user: account.email, pass: account.pass },
+      }),
       isBlocked: false,
-      blockedAt: null
+      blockedAt: null,
     };
   });
 
-/**
- * Detects if Nodemailer error is related to quota, sending limits, or suspensions
- */
-const isQuotaLimitError = (error: any): boolean => {
-  const errMsg = String(error?.message || error || '').toLowerCase();
-  const errCode = String(error?.code || '');
+let nextSenderIndex = 0;
+const ACCOUNT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
-  return (
-    errMsg.includes('limit') ||
-    errMsg.includes('quota') ||
-    errMsg.includes('blocked') ||
-    errMsg.includes('exceeded') ||
-    errMsg.includes('suspension') ||
-    errMsg.includes('rejected') ||
-    errCode === '454' ||
-    errCode === '421' ||
-    errCode === '550'
-  );
-};
+function isAccountAuthOrLimitError(error: any) {
+  const message = String(error?.message || error || '').toLowerCase();
+  const code = String(error?.code || '').toUpperCase();
+  const responseCode = String(error?.responseCode || '').toUpperCase();
+  return ['EAUTH', '535', '534', '454', '421'].includes(code)
+    || ['535', '534', '454', '421'].includes(responseCode)
+    || /daily.{0,20}(limit|quota)|sending.{0,20}(limit|quota)|quota|rate.?limit|too many messages|account.{0,20}(blocked|suspended)|authentication failed|invalid credentials/.test(message);
+}
 
-/**
- * Sends an email with automatic SMTP rotation, instant skip for blocked accounts,
- * unified replyTo forwarding, and 24-hour auto-reset cooldown.
- */
-const sendMailWithRotation = async (options: {
+async function sendMailWithRotation(options: {
   to: string;
   subject: string;
   html: string;
-}): Promise<any> => {
-  if (smtpPool.length === 0) {
-    throw new Error('No SMTP accounts are configured in the system.');
+  text?: string;
+}) {
+  if (!smtpPool.length) throw new Error('No SMTP accounts are configured.');
+
+  const now = Date.now();
+  for (const account of smtpPool) {
+    if (account.isBlocked && account.blockedAt && now - account.blockedAt >= ACCOUNT_COOLDOWN_MS) {
+      account.isBlocked = false;
+      account.blockedAt = null;
+    }
   }
 
-  const COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 Hours
-  const now = Date.now();
-
-  // Reset any accounts whose block duration has expired
-  smtpPool.forEach(acc => {
-    if (acc.isBlocked && acc.blockedAt && (now - acc.blockedAt > COOLDOWN_MS)) {
-      console.log(`🔄 [Mailer] 24-hour block expired for ${acc.email}. Unblocking account.`);
-      acc.isBlocked = false;
-      acc.blockedAt = null;
-    }
-  });
-
-  let lastError: any = null;
-
-  // Try active accounts sequentially
-  for (const acc of smtpPool) {
-    if (acc.isBlocked) {
-      console.log(`⏩ [Mailer] Skipping blocked account: ${acc.email}`);
-      continue;
-    }
+  let lastError: any;
+  for (let attempt = 0; attempt < smtpPool.length; attempt += 1) {
+    const index = (nextSenderIndex + attempt) % smtpPool.length;
+    const account = smtpPool[index];
+    if (account.isBlocked) continue;
 
     try {
-      const mailOptions = {
-        from: `"Synergy Event Team" <${acc.email}>`,
+      const info = await account.transporter.sendMail({
+        from: `"CCS Summit Registration" <${account.email}>`,
         to: options.to,
         subject: options.subject,
         html: options.html,
-        replyTo: smtpPool[0].email // Direct replies strictly to your primary inbox
-      };
-
-      const info = await acc.transporter.sendMail(mailOptions);
-      console.log(`✉️ [Mailer] Email sent successfully using ${acc.email} to: ${options.to}`);
+        ...(options.text ? { text: options.text } : {}),
+        replyTo: smtpPool[0].email,
+      });
+      nextSenderIndex = (index + 1) % smtpPool.length;
       return info;
     } catch (error: any) {
-      console.error(`⚠️ [Mailer] Failed to send email using ${acc.email}:`, error.message || error);
-
-      if (isQuotaLimitError(error)) {
-        console.warn(`⛔ [Mailer] Account ${acc.email} has hit its daily sending quota/limit. Marking as BLOCKED.`);
-        acc.isBlocked = true;
-        acc.blockedAt = Date.now();
-      }
-
       lastError = error;
-      // Loop automatically rolls over to try the next available unblocked transporter!
+      console.warn('[Mailer] Sender failed; trying the next configured account.', {
+        account: account.email,
+        code: String(error?.code || ''),
+        responseCode: Number(error?.responseCode || 0) || undefined,
+        diagnostic: Number(error?.responseCode) === 534
+          ? 'Gmail requires an app-specific password or browser sign-in for this account.'
+          : Number(error?.responseCode) === 535
+            ? 'Gmail rejected the username/password for this account.'
+            : undefined,
+      });
+      if (isAccountAuthOrLimitError(error)) {
+        account.isBlocked = true;
+        account.blockedAt = Date.now();
+      }
     }
   }
 
-  throw new Error(`All configured SMTP accounts failed to send the email. Last error: ${lastError?.message || lastError}`);
-};
+  throw Object.assign(
+    new Error(`All configured SMTP accounts failed (${String(lastError?.code || 'SMTP_ERROR')}).`),
+    { code: lastError?.code || 'SMTP_ERROR', responseCode: lastError?.responseCode },
+  );
+}
 
-/** Sends a short-lived ownership code through the existing rotating SMTP pool. */
+const escapeHtml = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, character => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[character] as string));
+
+/** Sends a short-lived ownership code through the rotating SMTP pool. */
 export const sendEmailVerificationCode = async (email: string, code: string) => {
   await sendMailWithRotation({
     to: email,
     subject: 'Your CCS Summit registration verification code',
-    html: `<div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px"><h2>Verify your email</h2><p>Use this code to verify the email address for your registration:</p><p style="font-size:32px;font-weight:bold;letter-spacing:8px">${code}</p><p>This code expires in 10 minutes. If you did not request it, you can ignore this email.</p></div>`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px"><h2>Verify your email</h2><p>Use this code to verify the email address for your registration:</p><p style="font-size:32px;font-weight:bold;letter-spacing:8px">${escapeHtml(code)}</p><p>This code expires in 10 minutes. If you did not request it, you can ignore this email.</p></div>`,
+    text: `Your registration verification code is ${code}. It expires in 10 minutes.`,
   });
 };
 
-/**
- * Sends a registration success email
- */
-export const sendRegistrationEmail = async (email: string, name: string, role?: string | string[]) => {
-  const roles = Array.isArray(role) ? role : (role ? [role] : []);
-  const isPoster = roles.includes('Poster Presenter') || roles.includes('Poster Attendee');
-
-  const html = `
-      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 10px;">
-        <h2 style="color: #2563eb; text-align: center;">Registration Successful!</h2>
-        <p>Hi <strong>${name}</strong>,</p>
-        <p>You are officially registered for the <strong>Synergy Event</strong>. We are excited to have you!</p>
-        
-        <div style="background-color: #f8fafc; padding: 15px; border-radius: 8px; margin: 20px 0;">
-          <h3 style="margin-top: 0; margin-bottom: 5px; color: #1e293b;">Event Schedule:</h3>
-          <p style="margin: 0 0 10px 0; color: #475569; font-weight: bold;">📅 May 20, 2026</p>
-          ${isPoster ? `
-            <ul style="list-style: none; padding-left: 0; margin: 0; color: #475569;">
-              <li>🎨 <strong>Poster Session & Exhibition:</strong> 11:00 AM – 5:00 PM</li>
-            </ul>
-          ` : `
-            <ul style="list-style: none; padding-left: 0; margin: 0; color: #475569;">
-              <li>☀️ <strong>AM Session:</strong> 9:00 AM – 12:00 PM</li>
-              <li>🌙 <strong>PM Session:</strong> 1:00 PM – 5:00 PM</li>
-            </ul>
-          `}
-        </div>
-
-        <div style="border-left: 4px solid #f59e0b; padding-left: 15px; margin: 20px 0;">
-          <p style="font-weight: bold; color: #b45309;">⚠️ Important Reminders:</p>
-          <ul style="padding-left: 20px;">
-            ${!isPoster ? `
-              <li><strong>Check-in Window:</strong> Attendance begins at <strong>8:00 AM</strong> and closes promptly at <strong>8:30 AM</strong>.</li>
-              <li><strong>Slot Policy:</strong> Please arrive early. Any pre-registered slots not claimed by <strong>8:30 AM</strong> will be released and allocated to walk-in participants.</li>
-            ` : ''}
-            ${roles.includes('Poster Attendee') ? `
-              <li><strong>Mandatory Attendance:</strong> You only need to log your attendance once during the exhibition session for certificate eligibility.</li>
-            ` : roles.includes('Poster Presenter') ? `
-              <li><strong>Mandatory Attendance:</strong> You need to record both your check-in and logout for the Poster Session to be eligible for a certificate.</li>
-            ` : `
-              <li><strong>Mandatory Attendance:</strong> You need to log your attendance for both the AM and PM sessions for certificate eligibility.</li>
-            `}
-          </ul>
-        </div>
-
-        <p style="text-align: center; color: #64748b; font-size: 12px; margin-top: 30px;">
-          This is an automated message. Please do not reply to this email.
-        </p>
-      </div>
-    `;
+/** Sends a database-driven registration confirmation; mail failures never undo registration. */
+export const sendRegistrationEmail = async (
+  email: string,
+  name: string,
+  detailsOrLegacyRole?: RegistrationEmailDetails | string | string[],
+) => {
+  const details: RegistrationEmailDetails = detailsOrLegacyRole && typeof detailsOrLegacyRole === 'object' && !Array.isArray(detailsOrLegacyRole)
+    ? detailsOrLegacyRole as RegistrationEmailDetails
+    : { roleCategory: Array.isArray(detailsOrLegacyRole) ? detailsOrLegacyRole.join(', ') : detailsOrLegacyRole };
+  const eventName = details.eventName?.trim() || 'the event';
+  const sessions = details.sessions || [];
+  const htmlSessions = sessions.length
+    ? `<ul>${sessions.map(session => `<li style="margin-bottom:12px"><strong>${escapeHtml(session.title)}</strong>${session.date ? `<br>${escapeHtml(session.date)}` : ''}${session.time ? ` · ${escapeHtml(session.time)}` : ''}${session.venue ? `<br>Venue: ${escapeHtml(session.venue)}` : ''}${session.location ? `<br>${escapeHtml(session.location)}` : ''}</li>`).join('')}</ul>`
+    : '<p>Schedule and venue details will be shared by the event organizers.</p>';
+  const textSessions = sessions.length
+    ? sessions.map(session => [
+      `• ${session.title}`,
+      session.date,
+      session.time,
+      session.venue ? `Venue: ${session.venue}` : undefined,
+      session.location,
+    ].filter(Boolean).join('\n')).join('\n\n')
+    : 'Schedule and venue details will be shared by the event organizers.';
+  const roleLine = details.roleCategory ? `<p><strong>Category:</strong> ${escapeHtml(details.roleCategory)}</p>` : '';
+  const textRoleLine = details.roleCategory ? `Category: ${details.roleCategory}\n` : '';
+  const safeName = escapeHtml(name);
+  const html = `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;color:#172033"><h2 style="color:#2563eb">Registration confirmed</h2><p>Hello <strong>${safeName}</strong>,</p><p>Your registration for <strong>${escapeHtml(eventName)}</strong> is confirmed.</p>${roleLine}<h3>Schedule and venue</h3>${htmlSessions}<p>We look forward to seeing you.</p></div>`;
+  const text = `Registration confirmed\n\nHello ${name},\nYour registration for ${eventName} is confirmed.\n${textRoleLine}\nSchedule and venue\n${textSessions}\n\nWe look forward to seeing you.`;
 
   try {
-    await sendMailWithRotation({
-      to: email,
-      subject: 'Synergy Event - Registration Confirmed!',
-      html
+    await sendMailWithRotation({ to: email, subject: `${eventName} — Registration Confirmed`, html, text });
+    return true;
+  } catch (error: any) {
+    console.warn('[Mailer] Registration confirmation could not be sent.', {
+      code: String(error?.code || 'SMTP_ERROR'),
+      responseCode: Number(error?.responseCode || 0) || undefined,
+      diagnostic: Number(error?.responseCode) === 534
+        ? 'Gmail requires an app-specific password or browser sign-in for the configured sender.'
+        : Number(error?.responseCode) === 535
+          ? 'Gmail rejected the username/password for the configured sender.'
+          : undefined,
     });
-  } catch (error) {
-    console.error('Error sending registration email after rotation fallback:', error);
+    return false;
   }
 };
 
-/**
- * Sends an attendance confirmation email with a unique verification ID
- */
+/** Sends an attendance confirmation with a unique verification ID. */
 export const sendAttendanceEmail = async (email: string, name: string, sessionType: string, verificationId: string) => {
   const sessionLabel = sessionType.toUpperCase().includes('PM') ? 'Afternoon (PM)' : 'Morning (AM)';
-  
-  const html = `
-      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 10px;">
-        <h2 style="color: #10b981; text-align: center;">Attendance Verified!</h2>
-        <p>Hi <strong>${name}</strong>,</p>
-        <p>Your attendance for the <strong>${sessionLabel}</strong> session has been successfully logged.</p>
-        
-        <div style="text-align: center; background-color: #ecfdf5; border: 2px dashed #10b981; padding: 20px; border-radius: 10px; margin: 25px 0;">
-          <p style="margin: 0; color: #064e3b; font-size: 14px; text-transform: uppercase; letter-spacing: 1px;">Unique Verification Code</p>
-          <h1 style="margin: 10px 0; color: #065f46; font-size: 32px; letter-spacing: 2px;">${verificationId}</h1>
-          <p style="margin: 0; color: #064e3b; font-size: 12px;">Present this code if manual verification is requested.</p>
-        </div>
-
-        <p>Enjoy the rest of the event!</p>
-
-        <p style="text-align: center; color: #64748b; font-size: 12px; margin-top: 30px;">
-          Verified on ${new Date().toLocaleDateString()} at ${new Date().toLocaleTimeString()}
-        </p>
-      </div>
-    `;
-
-  try {
-    await sendMailWithRotation({
-      to: email,
-      subject: `Attendance Verified - ${sessionLabel}`,
-      html
-    });
-  } catch (error) {
-    console.error('Error sending attendance email after rotation fallback:', error);
-  }
+  const html = `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px"><h2>Attendance verified</h2><p>Hello <strong>${escapeHtml(name)}</strong>,</p><p>Your attendance for the <strong>${escapeHtml(sessionLabel)}</strong> session has been recorded.</p><p>Verification code: <strong>${escapeHtml(verificationId)}</strong></p></div>`;
+  await sendMailWithRotation({
+    to: email,
+    subject: `Attendance Verified - ${sessionLabel}`,
+    html,
+    text: `Attendance verified. Your attendance for the ${sessionLabel} session has been recorded. Verification code: ${verificationId}`,
+  });
 };

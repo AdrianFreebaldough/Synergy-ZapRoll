@@ -9,7 +9,7 @@ function selectedSessionIds(metadataValue: unknown): Set<string> {
     ? metadataValue as Record<string, unknown>
     : {};
   const selections = metadata.session_selections && typeof metadata.session_selections === 'object'
-    ? Object.values(metadata.session_selections as Record<string, unknown>)
+    ? Object.values(metadata.session_selections as Record<string, unknown>).flatMap(value => Array.isArray(value) ? value : [value])
     : [];
   const values = [
     ...selections,

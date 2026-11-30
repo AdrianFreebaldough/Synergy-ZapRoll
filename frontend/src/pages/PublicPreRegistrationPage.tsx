@@ -70,7 +70,7 @@ const PublicPreRegistrationPage: React.FC = () => {
   const [roleFormLoading, setRoleFormLoading] = useState(false);
   const [roleError, setRoleError] = useState('');
   const [submissionBusy, setSubmissionBusy] = useState(false);
-  const [submissionResult, setSubmissionResult] = useState<{ registrationId?: string; existing: boolean } | null>(null);
+  const [submissionResult, setSubmissionResult] = useState<{ emailSent: boolean } | null>(null);
   const [submissionError, setSubmissionError] = useState('');
   const [submissionFields, setSubmissionFields] = useState<Record<string, string>>({});
   const [duplicateCheck, setDuplicateCheck] = useState<{ value: string; exists: boolean; checking: boolean; message: string }>({ value: '', exists: false, checking: false, message: '' });
@@ -284,7 +284,7 @@ const PublicPreRegistrationPage: React.FC = () => {
       if (consent) metadata.privacy_acknowledgment = consent;
       const payload: PreRegistrationPayload = { ...(fullName ? { full_name: fullName } : {}), ...(email ? { email } : {}), role_id: selectedRole.id, metadata };
       const response = await submitEventPreRegistration(eventId, payload);
-      setSubmissionResult({ registrationId: response.body?.data?.registration_id, existing: response.status === 200 || response.body?.data?.created === false });
+      setSubmissionResult({ emailSent: response.body?.data?.email_sent === true });
     } catch (error: any) {
       const statusCode = error.response?.status;
       const body = error.response?.data || {};
@@ -304,7 +304,13 @@ const PublicPreRegistrationPage: React.FC = () => {
   if (status === 'loading') return <div className="glass-card p-6">Loading pre-registration…</div>;
   if (status === 'closed') return <div className="glass-card p-6" role="status">Pre-registration is closed.</div>;
   if (status === 'unavailable') return <div className="glass-card p-6" role="alert">{submissionError || 'Pre-registration is unavailable.'}</div>;
-  if (submissionResult) return <div className="glass-card p-6" role="status"><h1 className="text-xl font-bold text-white">{submissionResult.existing ? 'Registration already received' : 'Registration confirmed'}</h1><p className="mt-2 text-app-text-secondary">{submissionResult.existing ? 'Your existing registration is confirmed.' : 'Your pre-registration has been received.'}</p>{submissionResult.registrationId && <p className="mt-2 text-sm text-app-text-muted">Registration ID: {submissionResult.registrationId}</p>}</div>;
+  if (submissionResult) return <div className="glass-card p-6" role="status">
+    <h1 className="text-xl font-bold text-white">Registration Confirmed</h1>
+    <p className="mt-2 text-app-text-secondary">Your pre-registration has been successfully recorded.</p>
+    {submissionResult.emailSent
+      ? <p className="mt-3 text-sm text-app-text-secondary">Please take a screenshot of this page for your records. We have also sent a registration confirmation to your email address—please check your inbox (and spam/junk folder) for your event details.</p>
+      : <p className="mt-3 text-sm text-app-text-secondary">Your pre-registration has been successfully recorded, but we could not send the confirmation email. Please take a screenshot of this page and contact the event organizers for your event details.</p>}
+  </div>;
 
   return <main className="max-w-3xl mx-auto glass-card p-5 md:p-8">
     {submissionError && <div role="alert" className="mt-5 rounded-lg border border-app-danger/30 bg-app-danger/10 p-3 text-sm text-app-danger">{submissionError}</div>}
