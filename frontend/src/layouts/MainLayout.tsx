@@ -1,6 +1,5 @@
 import React from 'react';
 import qcuLogo from '@assets/qcuLOGONOBG.jpg';
-import synergyLogo from '@assets/SynergyLogo.png';
 import ccsLogo from '@assets/ccsLOGO.png';
 
 interface MainLayoutProps {
@@ -19,12 +18,6 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
           <img 
             src={qcuLogo} 
             alt="QCU Logo" 
-            className="h-10 md:h-14 w-auto max-w-[80px] md:max-w-none opacity-90 transition-all hover:opacity-100 hover:scale-105"
-          />
-          <div className="h-8 md:h-12 w-px bg-app-border/50" />
-          <img 
-            src={synergyLogo} 
-            alt="Synergy Logo" 
             className="h-10 md:h-14 w-auto max-w-[80px] md:max-w-none opacity-90 transition-all hover:opacity-100 hover:scale-105"
           />
           <div className="h-8 md:h-12 w-px bg-app-border/50" />

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { useFormContext, useWatch } from 'react-hook-form';
 import { AttendanceQuestion } from '../../types/eventWorkspace';
 
@@ -23,7 +23,7 @@ const templatePattern = (question: AttendanceQuestion) => {
 };
 
 const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ question }) => {
-  const { register, control, setValue, formState: { errors } } = useFormContext<Record<string, any>>();
+  const { register, control, setValue, clearErrors, formState: { errors } } = useFormContext<Record<string, any>>();
   const value = useWatch({ control, name: question.id });
   const allValues = useWatch({ control }) || {};
   const rawType = String(question.type ?? (question as any).question_type ?? (question as any).questionType ?? (question as any).inputType ?? (question as any).input_type ?? (question as any).field_type ?? '').trim().toLowerCase().replace(/[ -]/g, '_');
@@ -35,6 +35,7 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
     section_header: 'header', privacy_notice: 'display', tel: 'text', phone: 'text', mobile: 'text', telephone: 'text',
   };
   const type = typeAliases[rawType] || rawType || 'text';
+  const allowMultiple = type === 'checkbox' || Boolean((question as any).allowMultiple ?? (question as any).allow_multiple);
   const options = optionsFor(question.options as unknown[] | undefined);
   if (question.hasOther && !options.some(option => ['other', 'others'].includes(option.label.toLowerCase()) || ['other', 'others'].includes(option.value.toLowerCase()))) options.push({ value: 'other', label: 'Other' });
   const identity = questionIdentity(question);
@@ -65,7 +66,19 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
   const fieldError = (errors as any)[question.id]?.message as string | undefined;
   const label = question.label || '';
   const showIf = (question as any).showIf ?? (question as any).show_if;
-  const conditionMet = !showIf || allValues[String(showIf.questionId ?? showIf.question_id ?? '')] === (showIf.equals ?? showIf.value);
+  const conditionValue = showIf ? allValues[String(showIf.questionId ?? showIf.question_id ?? '')] : undefined;
+  const conditionExpected = showIf?.equals ?? showIf?.value;
+  const conditionMet = !showIf || (Array.isArray(conditionValue)
+    ? conditionValue.some(item => String(item) === String(conditionExpected))
+    : String(conditionValue ?? '') === String(conditionExpected ?? ''));
+  useEffect(() => {
+    if (showIf && !conditionMet) {
+      if (value !== undefined && value !== null && value !== '' && !(Array.isArray(value) && value.length === 0)) {
+        setValue(question.id, allowMultiple ? [] : '', { shouldDirty: true, shouldValidate: false });
+      }
+      clearErrors(question.id);
+    }
+  }, [allowMultiple, clearErrors, conditionMet, question.id, setValue, showIf, value]);
   if (!conditionMet) return null;
 
   if (type === 'header') return <div className="space-y-1">{label && <h3 className="text-lg font-semibold text-white whitespace-pre-wrap">{label}</h3>}{question.description && <p className="whitespace-pre-wrap text-sm text-app-text-secondary">{question.description}</p>}</div>;
@@ -86,7 +99,7 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
 
   if (['radio', 'choice', 'multiple_choice', 'dropdown', 'select', 'checkbox'].includes(type)) {
     const showOther = Boolean(question.hasOther && (String(value || '').toLowerCase() === 'other' || (Array.isArray(value) && value.some(item => String(item).toLowerCase() === 'other'))));
-    return <fieldset className="space-y-2"><legend className="text-sm font-semibold text-white">{label}{question.required && ' *'}</legend>{question.description && <p className="whitespace-pre-wrap text-sm text-app-text-secondary">{question.description}</p>}{['radio', 'choice', 'multiple_choice'].includes(type) ? <div className="space-y-2">{options.map(option => <label key={option.value} className="flex items-center gap-2 text-sm text-app-text-secondary"><input type="radio" value={option.value} {...register(question.id, rules)} />{option.label}</label>)}</div> : type === 'checkbox' ? <div className="space-y-2">{options.map(option => <label key={option.value} className="flex items-center gap-2 text-sm text-app-text-secondary"><input type="checkbox" value={option.value} {...register(question.id, rules)} />{option.label}</label>)}</div> : <select aria-invalid={Boolean(fieldError)} className="w-full glass-input px-3.5 py-2.5" defaultValue="" {...register(question.id, rules)}><option value="" />{options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select>}{fieldError && <p role="alert" className="text-xs text-app-danger">{fieldError}</p>}{question.hasOther && options.some(option => option.value.toLowerCase() === 'other' || option.label.toLowerCase() === 'other') && showOther && <input aria-label={label} className="w-full glass-input px-3.5 py-2.5" {...register(`${question.id}_other`, { required: 'Please provide the other option.' })} />}</fieldset>;
+    return <fieldset className="space-y-2"><legend className="text-sm font-semibold text-white">{label}{question.required && ' *'}</legend>{question.description && <p className="whitespace-pre-wrap text-sm text-app-text-secondary">{question.description}</p>}{allowMultiple ? <div className="space-y-2">{options.map(option => <label key={option.value} className="flex items-center gap-2 text-sm text-app-text-secondary"><input type="checkbox" value={option.value} {...register(question.id, rules)} />{option.label}</label>)}</div> : ['radio', 'choice', 'multiple_choice'].includes(type) ? <div className="space-y-2">{options.map(option => <label key={option.value} className="flex items-center gap-2 text-sm text-app-text-secondary"><input type="radio" value={option.value} {...register(question.id, rules)} />{option.label}</label>)}</div> : <select aria-invalid={Boolean(fieldError)} className="w-full glass-input px-3.5 py-2.5" defaultValue="" {...register(question.id, rules)}><option value="" />{options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select>}{fieldError && <p role="alert" className="text-xs text-app-danger">{fieldError}</p>}{question.hasOther && options.some(option => option.value.toLowerCase() === 'other' || option.label.toLowerCase() === 'other') && showOther && <input aria-label={label} className="w-full glass-input px-3.5 py-2.5" {...register(`${question.id}_other`, { required: 'Please provide the other option.' })} />}</fieldset>;
   }
 
   if (type === 'rating' || type === 'linear_scale') {
