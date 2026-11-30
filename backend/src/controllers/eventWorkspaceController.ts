@@ -3,7 +3,7 @@ import { Request, Response } from 'express';
 import { config } from '../config/index.js';
 import { resolveAttendanceForm } from '../services/attendanceTemplateService.js';
 import { findExistingStudentCheckIn } from '../services/attendanceCheckInService.js';
-import { findEventParticipantDuplicate, normalizeParticipantStudentNumber, saveEventParticipant } from '../services/participantRegistrationService.js';
+import { findEventParticipantDuplicate, isParticipantNameField, normalizeParticipantName, normalizeParticipantNameFields, normalizeParticipantStudentNumber, saveEventParticipant } from '../services/participantRegistrationService.js';
 import { ensureSelectedSessionRegistration } from '../services/sessionRegistrationService.js';
 import { resolveEvaluationTemplate } from '../services/evaluationTemplateService.js';
 import { sendParticipantRegistrationConfirmation } from '../services/registrationEmailService.js';
@@ -554,6 +554,41 @@ function collectQuestions(pages: any[]): any[] {
   return (pages || []).flatMap(page => Array.isArray(page?.questions) ? page.questions : []);
 }
 
+function collectTemplateQuestionNodes(template: unknown): any[] {
+  let parsed: any = template;
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed); } catch { return []; }
+  }
+  const questions: any[] = [];
+  const visit = (node: any): void => {
+    if (Array.isArray(node)) { node.forEach(visit); return; }
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node.questions)) {
+      for (const question of node.questions) {
+        if (question && typeof question === 'object' && (question.id || question.field || question.name)) questions.push(question);
+        visit(question);
+      }
+    }
+    if (Array.isArray(node.pages)) visit(node.pages);
+    if (node.template && node.template !== node) visit(node.template);
+    if (node.data && node.data !== node) visit(node.data);
+    if (node.attendance_template && node.attendance_template !== node) visit(node.attendance_template);
+  };
+  visit(parsed);
+  return questions;
+}
+
+function normalizeNamedAnswers(answers: unknown, template: unknown): Record<string, unknown> {
+  const normalized = normalizeParticipantNameFields(answers && typeof answers === 'object' && !Array.isArray(answers) ? answers : {}) as Record<string, unknown>;
+  for (const question of collectTemplateQuestionNodes(template)) {
+    const id = String(question.id || question.field || question.name || '');
+    if (id && isParticipantNameQuestion(question) && typeof normalized[id] === 'string') {
+      normalized[id] = normalizeParticipantName(normalized[id]);
+    }
+  }
+  return normalized;
+}
+
 function requiredFieldIds(value: unknown): string[] {
   if (Array.isArray(value)) return value.map(item => typeof item === 'string' ? item : String((item as any)?.id || (item as any)?.field || (item as any)?.key || (item as any)?.name || '')).filter(Boolean);
   if (value && typeof value === 'object') return Object.entries(value).filter(([, required]) => Boolean(required)).map(([id]) => id);
@@ -568,6 +603,10 @@ function questionIsVisible(question: any, answers: Record<string, unknown>) {
   return Array.isArray(value) ? value.some(item => String(item) === String(expected)) : String(value ?? '') === String(expected ?? '');
 }
 
+function isParticipantNameQuestion(question: any) {
+  return isParticipantNameField([question?.id, question?.field, question?.name, question?.label].filter(Boolean).join(' '));
+}
+
 function questionRegex(question: any): RegExp | null {
   const raw = question?.pattern ?? question?.validation?.pattern ?? question?.config?.pattern;
   const source = typeof raw === 'string' ? raw : raw && typeof raw === 'object' ? raw.value ?? raw.regex : undefined;
@@ -578,9 +617,15 @@ function questionRegex(question: any): RegExp | null {
 function validateMetadata(template: any, sourceMetadata: unknown, selectedCategory: any = null, sessionChoices: any[] = []) {
   const errors: Record<string, string> = {};
   const metadata = sourceMetadata && typeof sourceMetadata === 'object' && !Array.isArray(sourceMetadata)
-    ? { ...(sourceMetadata as Record<string, unknown>) }
+    ? normalizeParticipantNameFields(sourceMetadata) as Record<string, unknown>
     : {};
   const questions = collectQuestions(template.data.pages);
+  for (const question of questions) {
+    const id = String(question?.id || '');
+    if (id && isParticipantNameQuestion(question) && typeof metadata[id] === 'string') {
+      metadata[id] = normalizeParticipantName(metadata[id]);
+    }
+  }
   const openingGroupSelected = isOpeningSessionsGroupChoice(metadata.day_1_session_id);
   const studentNumberQuestion = questions.find(question => /student.?number/i.test(`${question?.id || ''} ${question?.label || ''}`));
   if (studentNumberQuestion?.id && !isEmpty(metadata[String(studentNumberQuestion.id)])) {
@@ -794,7 +839,7 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
   const eventId = String(req.params.eventId);
   if (!UUID_PATTERN.test(eventId)) return res.status(400).json({ message: 'Invalid event ID.' });
 
-  let fullName = String(req.body?.full_name || '').trim();
+  let fullName = normalizeParticipantName(req.body?.full_name);
   let email = String(req.body?.email || '').trim().toLowerCase();
   let roleId = String(req.body?.role_id || '').trim();
   if (email && !EMAIL_PATTERN.test(email)) return res.status(400).json({ message: 'Enter a valid email address.', fields: { email: 'Enter a valid email address.' } });
@@ -908,17 +953,16 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
       const label = normalized(question?.label);
       return normalized(question?.subtype) === 'email' || id === 'email' || id.includes('email') || label === 'email' || label.includes('email address');
     });
-    const nameQuestion = templateQuestions.find(question => {
-      const id = normalized(question?.id).replace(/[^a-z0-9]/g, '');
-      const label = normalized(question?.label);
-      return ['name', 'fullname', 'studentname', 'studentfullname', 'participantname', 'participantfullname'].includes(id)
-        || label.includes('full name')
-        || label.includes('student name')
-        || label.includes('participant name')
-        || label === 'name';
-    });
+    const nameQuestions = templateQuestions.filter(isParticipantNameQuestion);
+    const nameQuestion = nameQuestions.find(question => /full.?name|participant.?name|student.?name/i.test(`${question?.id || ''} ${question?.label || ''}`))
+      || nameQuestions[0];
     if (!email && emailQuestion?.id) email = String(submittedMetadata[emailQuestion.id] || '').trim().toLowerCase();
-    if (!fullName && nameQuestion?.id) fullName = String(submittedMetadata[nameQuestion.id] || '').trim();
+    if (!fullName && nameQuestion?.id) {
+      const directName = nameQuestions.find(question => /full.?name|participant.?name|student.?name|^name$/i.test(`${question?.id || ''} ${question?.label || ''}`));
+      const nameParts = nameQuestions.filter(question => /first.?name|middle.?name|last.?name|surname|suffix/i.test(`${question?.id || ''} ${question?.label || ''}`));
+      const sourceQuestions = directName ? [directName] : nameParts.length ? nameParts : [nameQuestion];
+      fullName = normalizeParticipantName(sourceQuestions.map(question => submittedMetadata[String(question.id)] || '').filter(Boolean).join(' '));
+    }
     if (!email) {
       const fieldId = emailQuestion?.id ? String(emailQuestion.id) : 'email';
       return res.status(400).json({
@@ -1350,13 +1394,16 @@ export const submitAttendanceCheckIn = async (req: Request, res: Response) => {
   if (checkinMode && !['student-checkin', 'walk-in'].includes(checkinMode)) return res.status(400).json({ message: 'The requested check-in mode is not supported.' });
   try {
     if (checkinMode === 'walk-in') {
-      const email = String(req.body?.email || '').trim();
-      const fullName = String(req.body?.full_name || '').trim();
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      const fullName = normalizeParticipantName(req.body?.full_name);
       const roleId = String(req.body?.role_id || '');
-      const metadata = req.body?.metadata && typeof req.body.metadata === 'object' && !Array.isArray(req.body.metadata)
-        ? { ...(req.body.metadata as Record<string, unknown>) } : {};
-      const answers = req.body?.answers && typeof req.body.answers === 'object' && !Array.isArray(req.body.answers)
-        ? { ...(req.body.answers as Record<string, unknown>) } : {};
+      const metadata = normalizeParticipantNameFields(req.body?.metadata && typeof req.body.metadata === 'object' && !Array.isArray(req.body.metadata)
+        ? req.body.metadata : {}) as Record<string, unknown>;
+      metadata.full_name = fullName;
+      const { data: scheduleTemplate, error: templateError } = await attendanceSupabase.from('event_schedule')
+        .select('attendance_template').eq('id', sessionId).eq('event_id', eventId).maybeSingle();
+      if (templateError) throw Object.assign(new Error('Unable to load the session form configuration.'), { status: 503, operation: 'walk-in session template lookup', code: templateError.code });
+      const answers = normalizeNamedAnswers(req.body?.answers, scheduleTemplate?.attendance_template);
       if (!EMAIL_PATTERN.test(email)) return res.status(400).json({ message: 'Enter a valid email address.', fields: { email: 'Enter a valid email address.' } });
       if (!fullName) return res.status(400).json({ message: 'Full name is required.', fields: { full_name: 'Full name is required.' } });
       if (!UUID_PATTERN.test(roleId)) return res.status(400).json({ message: 'Choose a valid participant category.', fields: { role_id: 'Participant category is required.' } });

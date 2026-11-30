@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { useFormContext, useWatch } from 'react-hook-form';
 import { AttendanceQuestion } from '../../types/eventWorkspace';
+import { isParticipantNameQuestion, normalizeParticipantName } from '../../utils/participantNames';
 
 const optionsFor = (options: unknown[] = []) => options.map(option => {
   if (typeof option === 'string' || typeof option === 'number') return { value: String(option), label: String(option) };
@@ -42,6 +43,7 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
   const isPhone = /(?:^|_)(?:contact_number|mobile(?:_number)?|phone(?:_number)?|telephone|tel)(?:$|_)/.test(identity)
     || /(?:^|\s)(?:tel|phone|mobile|telephone)(?:$|\s)/.test(identity);
   const isStudentNumber = /student.?number|student.?id/.test(identity);
+  const isNameField = isParticipantNameQuestion(question);
   const isEmail = type === 'email' || /email/.test(identity);
   const pattern = templatePattern(question);
   const minLength = Number((question as any).minLength ?? (question as any).min_length ?? (question as any).validation?.minLength ?? (question as any).config?.minLength);
@@ -89,8 +91,20 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
     const long = ['long_text', 'paragraph'].includes(type) || (type === 'text' && ['long', 'paragraph'].includes(String(question.subtype || '').toLowerCase()));
     const inputType = isEmail ? 'email' : 'text';
     const registration = register(question.id, rules);
-    return <label className="block space-y-2 text-sm font-semibold text-white">{label}{question.required && ' *'}{question.description && <span className="block whitespace-pre-wrap text-xs font-normal text-app-text-secondary">{question.description}</span>}{long ? <textarea aria-invalid={Boolean(fieldError)} maxLength={Number.isFinite(maxLength) && maxLength > 0 ? maxLength : undefined} className="w-full glass-input px-3.5 py-2.5 text-sm min-h-[90px]" {...registration} /> : <input type={inputType} inputMode={isPhone ? 'numeric' : isStudentNumber ? 'text' : type === 'number' ? 'decimal' : undefined} maxLength={isPhone ? 11 : isStudentNumber ? 7 : Number.isFinite(maxLength) && maxLength > 0 ? maxLength : undefined} aria-invalid={Boolean(fieldError)} className="w-full glass-input px-3.5 py-2.5 text-sm" {...registration} onChange={event => {
-      if (isPhone) {
+    return <label className="block space-y-2 text-sm font-semibold text-white">{label}{question.required && ' *'}{question.description && <span className="block whitespace-pre-wrap text-xs font-normal text-app-text-secondary">{question.description}</span>}{long ? <textarea aria-invalid={Boolean(fieldError)} maxLength={Number.isFinite(maxLength) && maxLength > 0 ? maxLength : undefined} className="w-full glass-input px-3.5 py-2.5 text-sm min-h-[90px]" {...registration} onChange={event => {
+      if (isNameField) event.currentTarget.value = event.currentTarget.value.toUpperCase();
+      void registration.onChange(event);
+    }} onBlur={event => {
+      void registration.onBlur(event);
+      if (isNameField) {
+        const normalized = normalizeParticipantName(event.currentTarget.value);
+        event.currentTarget.value = normalized;
+        setValue(question.id, normalized, { shouldDirty: true, shouldValidate: true });
+      }
+    }} /> : <input type={inputType} inputMode={isPhone ? 'numeric' : isStudentNumber ? 'text' : type === 'number' ? 'decimal' : undefined} maxLength={isPhone ? 11 : isStudentNumber ? 7 : Number.isFinite(maxLength) && maxLength > 0 ? maxLength : undefined} aria-invalid={Boolean(fieldError)} className="w-full glass-input px-3.5 py-2.5 text-sm" {...registration} onChange={event => {
+      if (isNameField) {
+        event.currentTarget.value = event.currentTarget.value.toUpperCase();
+      } else if (isPhone) {
         const digits = event.currentTarget.value.replace(/\D/g, '').slice(0, 11);
         event.currentTarget.value = digits;
       } else if (isStudentNumber) {
@@ -108,6 +122,13 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
         }
       }
       void registration.onChange(event);
+    }} onBlur={event => {
+      void registration.onBlur(event);
+      if (isNameField) {
+        const normalized = normalizeParticipantName(event.currentTarget.value);
+        event.currentTarget.value = normalized;
+        setValue(question.id, normalized, { shouldDirty: true, shouldValidate: true });
+      }
     }} />}{fieldError && <span role="alert" className="block text-xs font-normal text-app-danger">{fieldError}</span>}</label>;
   }
 
