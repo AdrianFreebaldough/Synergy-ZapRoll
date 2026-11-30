@@ -3,7 +3,7 @@ import { Request, Response } from 'express';
 import { config } from '../config/index.js';
 import { resolveAttendanceForm } from '../services/attendanceTemplateService.js';
 import { findExistingStudentCheckIn } from '../services/attendanceCheckInService.js';
-import { findEventParticipantDuplicate, saveEventParticipant } from '../services/participantRegistrationService.js';
+import { findEventParticipantDuplicate, normalizeParticipantStudentNumber, saveEventParticipant } from '../services/participantRegistrationService.js';
 import { ensureSelectedSessionRegistration } from '../services/sessionRegistrationService.js';
 import { resolveEvaluationTemplate } from '../services/evaluationTemplateService.js';
 import { attendanceSupabase } from '../supabase/attendanceClient.js';
@@ -418,17 +418,14 @@ export const getEventWorkspaceRoleForm = async (req: Request, res: Response) => 
   const roleId = String(req.params.roleId);
   const type = String(req.query.type || '');
   if (!['pre-registration', 'attendance', 'evaluation', 'walk-in'].includes(type)) return res.status(400).json({ message: 'The requested form type is not supported.' });
-  if (!UUID_PATTERN.test(roleId)) return res.status(400).json({ message: type === 'attendance' ? 'Invalid attendance session ID.' : 'Invalid participant category ID.' });
+  if (!UUID_PATTERN.test(roleId) && type !== 'evaluation') return res.status(400).json({ message: type === 'attendance' ? 'Invalid session ID.' : 'Invalid participant category ID.' });
   try {
     if (type === 'attendance') {
       const attendanceForm = await resolveAttendanceForm(roleId);
       return res.status(200).json(attendanceForm);
     }
     if (type === 'evaluation') {
-      const session = await attendanceSupabase.from('event_schedule').select('event_id').eq('id', roleId).maybeSingle();
-      if (session.error) throw session.error;
-      if (!session.data?.event_id) return res.status(404).json({ message: 'Evaluation session was not found.' });
-      const data = await resolveEvaluationTemplate(String(session.data.event_id), { sessionId: roleId });
+      const data = await resolveEvaluationTemplate('', { sessionId: roleId });
       return res.status(200).json({ data });
     }
     if (type === 'walk-in') {
@@ -556,6 +553,13 @@ function questionIsVisible(question: any, answers: Record<string, unknown>) {
   return answers[String(condition.questionId ?? condition.question_id ?? '')] === (condition.equals ?? condition.value);
 }
 
+function questionRegex(question: any): RegExp | null {
+  const raw = question?.pattern ?? question?.validation?.pattern ?? question?.config?.pattern;
+  const source = typeof raw === 'string' ? raw : raw && typeof raw === 'object' ? raw.value ?? raw.regex : undefined;
+  if (typeof source !== 'string' || !source) return null;
+  try { return new RegExp(source); } catch { return null; }
+}
+
 function validateMetadata(template: any, sourceMetadata: unknown, selectedCategory: any = null, sessionChoices: any[] = []) {
   const errors: Record<string, string> = {};
   const metadata = sourceMetadata && typeof sourceMetadata === 'object' && !Array.isArray(sourceMetadata)
@@ -632,6 +636,36 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
       continue;
     }
     if (normalized(question.type) === 'header' || isEmpty(metadata[id])) continue;
+    const identity = [id, question.field, question.name, question.label, question.type, question.subtype, question.input_type, question.inputType]
+      .filter(Boolean).join(' ').toLowerCase().replace(/[\s-]+/g, '_');
+    const value = String(metadata[id]).trim();
+    const isPhone = /(?:^|_)(?:contact_number|mobile(?:_number)?|phone(?:_number)?|telephone|tel)(?:$|_)/.test(identity)
+      || /(?:^|\s)(?:tel|phone|mobile|telephone)(?:$|\s)/.test(identity);
+    const isEmail = normalized(question.type) === 'email' || normalized(question.subtype) === 'email' || /email/.test(identity);
+    if (isPhone && !/^\d{11}$/.test(value)) {
+      errors[id] = 'Enter an 11-digit contact number.';
+      continue;
+    }
+    if (isEmail && !EMAIL_PATTERN.test(value)) {
+      errors[id] = 'Enter a valid email address.';
+      continue;
+    }
+    const minLength = Number(question.minLength ?? question.min_length ?? question.validation?.minLength ?? question.config?.minLength);
+    const maxLength = Number(question.maxLength ?? question.max_length ?? question.validation?.maxLength ?? question.config?.maxLength);
+    if (Number.isFinite(minLength) && minLength > 0 && value.length < minLength) {
+      errors[id] = `Enter at least ${minLength} characters.`;
+      continue;
+    }
+    if (Number.isFinite(maxLength) && maxLength > 0 && value.length > maxLength) {
+      errors[id] = `Enter no more than ${maxLength} characters.`;
+      continue;
+    }
+    const pattern = questionRegex(question);
+    if (pattern && !pattern.test(value)) {
+      errors[id] = typeof question.pattern?.message === 'string' ? question.pattern.message
+        : typeof question.validation?.message === 'string' ? question.validation.message : 'Enter a value in the required format.';
+      continue;
+    }
     if (normalized(question.type) === 'likert' && Array.isArray(question.statements)) {
       const answer = metadata[id];
       if (!answer || typeof answer !== 'object' || Array.isArray(answer)) {
@@ -932,6 +966,10 @@ function validateFeedbackAnswers(form: any, source: unknown) {
   const errors: Record<string, string> = {};
   const visibleQuestions = questions.filter(question => feedbackQuestionVisible(question, answers));
   const hiddenQuestionIds = new Set(questions.filter(question => !feedbackQuestionVisible(question, answers)).map(question => String(question.id)));
+  for (const id of hiddenQuestionIds) {
+    delete answers[id];
+    delete answers[`${id}_other`];
+  }
   for (const id of requiredFields) if (!hiddenQuestionIds.has(id) && isEmpty(answers[id])) errors[id] = `${id.replace(/_/g, ' ')} is required.`;
   for (const question of visibleQuestions) {
     const id = String(question?.id || '');
@@ -972,7 +1010,10 @@ function validateFeedbackAnswers(form: any, source: unknown) {
       if (!Number.isFinite(Number(value)) || Number(value) < min || Number(value) > max) errors[id] = 'Choose a valid scale value.';
     }
     if (normalized(question.type) === 'rating') {
-      const valid = choices.length ? choices.some(option => option.value === String(value) || option.label === String(value)) : Number(value) >= 1 && Number(value) <= 5;
+      const min = Number(question.min ?? question.config?.scale_start ?? 1);
+      const max = Number(question.maxRating ?? question.max_rating ?? question.max ?? question.config?.scale_end ?? 5);
+      const valid = choices.length ? choices.some(option => option.value === String(value) || option.label === String(value))
+        : Number.isFinite(Number(value)) && Number(value) >= min && Number(value) <= max;
       if (!valid) errors[id] = 'Choose a valid rating.';
     }
     if (['grid_multiple_choice', 'grid_checkbox'].includes(normalized(question.type))) {
@@ -984,7 +1025,7 @@ function validateFeedbackAnswers(form: any, source: unknown) {
         const answer = rowAnswers[rowId];
         if (question.required && isEmpty(answer)) { errors[`${id}.${rowId}`] = 'Answer this row.'; continue; }
         const selected = Array.isArray(answer) ? answer.map(String) : isEmpty(answer) ? [] : [String(answer)];
-        const allowedColumns = columns.map((column: any, columnIndex: number) => String(column?.value ?? column?.id ?? column?.label ?? column?.name ?? column ?? columnIndex));
+        const allowedColumns = columns.map((column: any, columnIndex: number) => String(column?.session_id ?? column?.sessionId ?? column?.value ?? column?.id ?? column?.label ?? column?.name ?? column ?? columnIndex));
         if (selected.some(item => !allowedColumns.includes(item))) errors[`${id}.${rowId}`] = 'Select a valid grid option.';
       }
     }
@@ -1012,16 +1053,83 @@ export const submitEvaluationFeedback = async (req: Request, res: Response) => {
   const eventId = String(req.params.eventId || '');
   const sessionId = String(req.body?.session_id || '');
   if (!UUID_PATTERN.test(eventId) || !UUID_PATTERN.test(sessionId)) return res.status(400).json({ message: 'Valid event and evaluation session IDs are required.' });
-  const email = String(req.body?.email || '').trim().toLowerCase();
-  if (!EMAIL_PATTERN.test(email)) return res.status(400).json({ message: 'Enter a valid email address.', fields: { email: 'Enter a valid email address.' } });
+  const checkinId = String(req.body?.checkin_id || '').trim();
+  if (checkinId && !UUID_PATTERN.test(checkinId)) return res.status(400).json({ message: 'The session check-in receipt is invalid.' });
   try {
     const form = { data: await resolveEvaluationTemplate(eventId, { sessionId }) };
     const validation = validateFeedbackAnswers(form, req.body?.answers);
     if (Object.keys(validation.errors).length) return res.status(400).json({ message: 'Review the highlighted feedback answers.', fields: validation.errors });
-    const { data: participant, error: participantError } = await attendanceSupabase.from('event_participants')
-      .select('id').eq('event_id', eventId).ilike('email', email).limit(1).maybeSingle();
-    if (participantError) throw participantError;
-    if (!participant) return res.status(404).json({ message: 'No participant with this email was found for the event.' });
+
+    const identityQuestions = collectQuestions(form.data.pages);
+    const identityFor = (question: any): 'email' | 'student_number' | undefined => {
+      const id = normalized(question.id).replace(/[^a-z0-9]/g, '');
+      const label = normalized(question.label);
+      const configured = normalized(question.respondent_identity ?? question.respondentIdentity ?? question.identity);
+      if (['email', 'studentnumber', 'student_number'].includes(configured)) return configured.replace(/[^a-z]/g, '') === 'email' ? 'email' : 'student_number';
+      if (normalized(question.type) === 'email' || normalized(question.subtype) === 'email' || id.includes('email') || label.includes('email address')) return 'email';
+      if (id.includes('studentnumber') || label.includes('student number')) return 'student_number';
+      return undefined;
+    };
+    const identityQuestionsByKind = {
+      email: identityQuestions.find(question => identityFor(question) === 'email'),
+      student_number: identityQuestions.find(question => identityFor(question) === 'student_number'),
+    };
+    const email = identityQuestionsByKind.email
+      ? String(validation.answers[String(identityQuestionsByKind.email.id)] ?? '').trim().toLowerCase()
+      : '';
+    const studentNumber = identityQuestionsByKind.student_number
+      ? String(validation.answers[String(identityQuestionsByKind.student_number.id)] ?? '').trim()
+      : '';
+    if (email && !EMAIL_PATTERN.test(email)) {
+      return res.status(400).json({ message: 'Enter a valid email address.', fields: { [String(identityQuestionsByKind.email?.id || 'email')]: 'Enter a valid email address.' } });
+    }
+
+    let identityParticipant: any = null;
+    if (email) {
+      const { data, error } = await attendanceSupabase.from('event_participants')
+        .select('id,email,metadata').eq('event_id', eventId).ilike('email', email).limit(2);
+      if (error) throw error;
+      const matches = (data || []).filter((participant: any) => String(participant.email || '').trim().toLowerCase() === email);
+      if (matches.length > 1) return res.status(404).json({ message: 'The respondent details do not identify a unique event participant.' });
+      identityParticipant = matches[0] || null;
+    } else if (studentNumber) {
+      for (let offset = 0; ; offset += 1000) {
+        const { data, error } = await attendanceSupabase.from('event_participants')
+          .select('id,email,metadata').eq('event_id', eventId)
+          .not('metadata->>student_number', 'is', 'null').range(offset, offset + 999);
+        if (error) throw error;
+        const rows = data || [];
+        const matches = rows.filter((participant: any) => normalizeParticipantStudentNumber(participant.metadata?.student_number)
+          === normalizeParticipantStudentNumber(studentNumber));
+        if (matches.length > 1) return res.status(404).json({ message: 'The respondent details do not identify a unique event participant.' });
+        identityParticipant = matches[0] || null;
+        if (identityParticipant || rows.length < 1000) break;
+      }
+    }
+    if ((email || studentNumber) && !identityParticipant) return res.status(404).json({ message: 'No event participant matches the identity answer in this feedback template.' });
+    if (identityParticipant && studentNumber
+      && normalizeParticipantStudentNumber(identityParticipant.metadata?.student_number) !== normalizeParticipantStudentNumber(studentNumber)) {
+      return res.status(404).json({ message: 'The identity answers do not match the same event registration.' });
+    }
+
+    let participant = identityParticipant;
+    if (checkinId) {
+      const { data: receipt, error: receiptError } = await attendanceSupabase.from('event_checkins')
+        .select('participant_id').eq('id', checkinId).eq('event_id', eventId).eq('session_id', sessionId).maybeSingle();
+      if (receiptError) throw receiptError;
+      if (!receipt) return res.status(403).json({ message: 'The check-in receipt does not match this event session.' });
+      if (identityParticipant && String(identityParticipant.id) !== String(receipt.participant_id)) {
+        return res.status(403).json({ message: 'The template identity answer does not match this session check-in.' });
+      }
+      const { data: receiptParticipant, error: receiptParticipantError } = await attendanceSupabase.from('event_participants')
+        .select('id,email,metadata').eq('id', receipt.participant_id).eq('event_id', eventId).maybeSingle();
+      if (receiptParticipantError) throw receiptParticipantError;
+      participant = receiptParticipant;
+    }
+    if (!identityParticipant && !checkinId) {
+      return res.status(400).json({ message: 'The feedback template must define a respondent identity question, or feedback must be opened on the device with the session check-in receipt.' });
+    }
+    if (!participant) return res.status(404).json({ message: 'No event participant matches this feedback submission.' });
     const { data: attendance, error: attendanceError } = await attendanceSupabase.from('event_checkins')
       .select('id').eq('event_id', eventId).eq('session_id', sessionId).eq('participant_id', participant.id).limit(1).maybeSingle();
     if (attendanceError) throw attendanceError;
@@ -1034,7 +1142,6 @@ export const submitEvaluationFeedback = async (req: Request, res: Response) => {
       event_id: eventId,
       session_id: sessionId,
       participant_id: participant.id,
-      email,
       answers: validation.answers,
       submitted_at: new Date().toISOString(),
     }).select('id').single();
@@ -1044,7 +1151,10 @@ export const submitEvaluationFeedback = async (req: Request, res: Response) => {
   } catch (error) {
     const status = Number((error as any)?.status);
     if (status >= 400 && status <= 599) return res.status(status).json({ message: (error as Error).message });
-    console.error('Evaluation feedback database submission failed:', error);
+    console.error('Evaluation feedback database submission failed:', {
+      operation: (error as any)?.operation || 'event session feedback insert',
+      code: (error as any)?.code || 'unknown',
+    });
     return res.status(503).json({ message: 'Feedback service is temporarily unavailable.' });
   }
 };
@@ -1130,7 +1240,7 @@ function choicesForLikert(question: any) {
   const direct = questionOptions({ ...question, type: 'choice' });
   if (direct.length) return direct;
   const scale = question.likertScaleType ?? question.likert_scale_type ?? question.config?.likertScaleType;
-  if (Array.isArray(scale)) return scale.map((item: any, index: number) => ({ value: String(item?.value ?? item?.id ?? item?.label ?? item), label: String(item?.label ?? item?.name ?? item?.value ?? item) })).filter((item: any) => item.value && item.label);
+  if (Array.isArray(scale)) return scale.map((item: any) => ({ value: String(item?.session_id ?? item?.sessionId ?? item?.value ?? item?.id ?? item?.label ?? item), label: String(item?.label ?? item?.name ?? item?.title ?? item?.value ?? item) })).filter((item: any) => item.value && item.label);
   if (typeof scale === 'string' && /[,|;]/.test(scale)) return scale.split(/[,|;]/).map((item: string) => item.trim()).filter(Boolean).map((item: string) => ({ value: item, label: item }));
   const min = Number(question.config?.scale_start ?? question.min ?? 1);
   const max = Number(question.config?.scale_end ?? question.max ?? (typeof scale === 'string' && /\d/.test(scale) ? 5 : 5));

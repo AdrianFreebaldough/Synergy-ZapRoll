@@ -1,4 +1,3 @@
-import { supabase } from '../supabase/client.js';
 import { attendanceSupabase } from '../supabase/attendanceClient.js';
 
 type JsonRecord = Record<string, any>;
@@ -18,7 +17,7 @@ function normalizePages(value: unknown, row: JsonRecord) {
   for (let depth = 0; depth < 3; depth++) {
     const wrapper = asRecord(source);
     if (!wrapper) break;
-    const nested = wrapper.template ?? wrapper.evaluation_template ?? wrapper.data;
+    const nested = wrapper.template ?? wrapper.feedback_template ?? wrapper.evaluation_template ?? wrapper.data;
     if (nested === undefined || nested === source) break;
     source = parse(nested);
   }
@@ -27,114 +26,116 @@ function normalizePages(value: unknown, row: JsonRecord) {
     ? source
     : Array.isArray(root.pages)
       ? root.pages
-      : Array.isArray(root.questions) && root.questions.some((item: unknown) => {
-          const candidate = asRecord(item);
-          return Array.isArray(candidate?.questions) || Array.isArray(candidate?.Questions);
-        })
-        ? root.questions
-        : Array.isArray(root.questions)
-          ? [{ id: 'evaluation_page_1', title: root.title, description: root.description, questions: root.questions }]
-          : [];
+      : Array.isArray(root.sections)
+        ? root.sections
+        : Array.isArray(root.questions) && root.questions.some((item: unknown) => {
+            const candidate = asRecord(item);
+            return Array.isArray(candidate?.questions) || Array.isArray(candidate?.Questions) || Array.isArray(candidate?.sections);
+          })
+          ? root.questions
+          : Array.isArray(root.questions)
+            ? [{ ...root, questions: root.questions }]
+            : [];
+
+  const flattenQuestions = (items: unknown[], pageIndex: number, path = 'question', inheritedShowIf?: unknown, inheritedRequired = false): any[] =>
+    (items || []).flatMap((value, questionIndex) => {
+      const question = asRecord(value);
+      if (!question) return [];
+      const currentPath = `${path}_${questionIndex + 1}`;
+      const showIf = question.showIf ?? question.show_if ?? inheritedShowIf;
+      const required = question.required ?? question.is_required ?? question.isRequired ?? inheritedRequired;
+      const children = Array.isArray(question.questions) ? question.questions
+        : Array.isArray(question.Questions) ? question.Questions
+          : Array.isArray(question.sections) ? question.sections : null;
+      if (children) {
+        const header = question.title || question.description ? [{
+          id: String(question.id ?? `evaluation_group_${pageIndex + 1}_${currentPath}`),
+          type: 'header', label: question.title ?? '', description: question.description ?? question.subtitle,
+          required: false, ...(showIf ? { showIf } : {}),
+        }] : [];
+        return [...header, ...flattenQuestions(children, pageIndex, currentPath, showIf, required)];
+      }
+      return [{
+        ...question,
+        id: String(question.id ?? question.key ?? question.name ?? `evaluation_${pageIndex + 1}_${currentPath}`),
+        label: String(question.label ?? question.title ?? question.header ?? question.prompt ?? ''),
+        type: String(question.type ?? question.question_type ?? question.questionType ?? question.input_type ?? question.field_type ?? 'text').toLowerCase(),
+        required: Boolean(required),
+        options: question.options ?? question.choices ?? [],
+        statements: question.statements ?? question.rows ?? [],
+        hasOther: Boolean(question.hasOther ?? question.has_other),
+        ...(showIf ? { showIf } : {}),
+      }];
+    });
 
   const pages = candidates.filter((item: unknown) => asRecord(item)).map((item: unknown, pageIndex: number) => {
     const page = asRecord(item)!;
-    const questions = Array.isArray(page.questions) ? page.questions : Array.isArray(page.Questions) ? page.Questions : [];
+    const questions = Array.isArray(page.questions) ? page.questions
+      : Array.isArray(page.Questions) ? page.Questions : [];
     return {
       ...page,
       id: String(page.id ?? page.key ?? `evaluation_page_${pageIndex + 1}`),
       title: String(page.title ?? page.section_title ?? ''),
       description: page.description == null ? undefined : String(page.description),
-      questions: questions.filter((q: unknown) => asRecord(q)).map((q: unknown, questionIndex: number) => {
-        const question = asRecord(q)!;
-        return {
-          ...question,
-          id: String(question.id ?? question.key ?? question.name ?? `evaluation_${pageIndex + 1}_question_${questionIndex + 1}`),
-          label: String(question.label ?? question.title ?? question.header ?? ''),
-          type: String(question.type ?? question.input_type ?? 'text').toLowerCase(),
-          required: Boolean(question.required ?? question.is_required),
-          options: question.options ?? question.choices ?? [],
-          statements: question.statements ?? question.rows ?? [],
-          hasOther: Boolean(question.hasOther ?? question.has_other),
-        };
-      }),
+      questions: flattenQuestions(questions, pageIndex),
     };
   });
   return { root, pages };
 }
 
-function sessionKey(row: JsonRecord): string {
-  const { root } = normalizePages(row.questions, row);
-  return String(row.session_id ?? row.sessionId ?? root.session_id ?? root.sessionId ?? '');
+function feedbackUrlPathId(value: unknown) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  try {
+    const url = new URL(value, 'https://feedback.invalid');
+    return decodeURIComponent(url.pathname.split('/').filter(Boolean).at(-1) || '');
+  } catch {
+    return '';
+  }
 }
 
-export async function resolveEvaluationTemplate(eventId: string, options: { sessionId?: string; legacySession?: string } = {}) {
+export async function resolveEvaluationTemplate(eventId: string, options: { sessionId?: string; legacySession?: string } = {}): Promise<JsonRecord> {
   if (options.sessionId) {
-    const { data: session, error } = await attendanceSupabase.from('event_schedule')
-      .select('id,event_id,title,feedback_url,feedback_template,event:events(id,name,event_mode,lifecycle)')
-      .eq('id', options.sessionId).eq('event_id', eventId).maybeSingle();
-    if (error) throw Object.assign(new Error('Evaluation session could not be loaded.'), { status: 503 });
+    const select = 'id,event_id,title,feedback_url,feedback_template,venue:event_venues(id,name),event:events(id,name,event_mode,lifecycle)';
+    const identifier = options.sessionId.trim();
+    const looksLikeUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(identifier);
+    let session: any = null;
+    if (looksLikeUuid) {
+      const result = await attendanceSupabase.from('event_schedule').select(select).eq('id', identifier).maybeSingle();
+      if (result.error) throw Object.assign(new Error('Evaluation session could not be loaded.'), { status: 503 });
+      session = result.data;
+    }
+    if (!session) {
+      const exact = await attendanceSupabase.from('event_schedule').select(select).eq('feedback_url', identifier).maybeSingle();
+      if (exact.error) throw Object.assign(new Error('Evaluation session could not be loaded.'), { status: 503 });
+      session = exact.data;
+    }
+    if (!session && !looksLikeUuid) {
+      const linked = await attendanceSupabase.from('event_schedule').select(select).not('feedback_url', 'is', 'null').limit(1000);
+      if (linked.error) throw Object.assign(new Error('Evaluation session could not be loaded.'), { status: 503 });
+      session = (linked.data || []).find((row: any) => feedbackUrlPathId(row.feedback_url) === identifier) || null;
+    }
     const event = asRecord(session?.event);
-    if (!session || !event) {
+    if (!session || !event || (eventId && String(session.event_id) !== eventId)) {
       throw Object.assign(new Error('Evaluation session was not found.'), { status: 404 });
     }
     if (event.lifecycle === 'archived') throw Object.assign(new Error('Evaluation is closed for this session.'), { status: 410 });
     if (event.event_mode !== 'scheduled' || event.lifecycle === 'draft') throw Object.assign(new Error('Evaluation session was not found.'), { status: 404 });
-    if (session.feedback_template == null) throw Object.assign(new Error('No evaluation template was found for this session.'), { status: 404 });
+    if (session.feedback_template == null || session.feedback_template === '') throw Object.assign(new Error('No evaluation template was found for this session.'), { status: 404 });
     const row: JsonRecord = { ...asRecord(session.feedback_template), id: session.id, session_id: session.id };
     const { root, pages } = normalizePages(session.feedback_template, row);
     if (!pages.length) throw Object.assign(new Error('The evaluation template has no supported pages.'), { status: 404 });
+    const venue = asRecord(session.venue);
     return {
       ...root,
       id: String(session.id), eventId: String(session.event_id), event_id: String(session.event_id),
-      eventName: String(event.name || ''), eventMode: String(event.event_mode || ''), lifecycle: String(event.lifecycle || ''),
-      sessionId: String(session.id), sessionTitle: String(session.title || ''),
-      feedback_url: session.feedback_url, title: String(root.title ?? 'Session feedback'),
-      description: root.description, pages, open: true, is_active: true,
+      eventName: event.name == null ? undefined : String(event.name), eventMode: event.event_mode == null ? undefined : String(event.event_mode), lifecycle: event.lifecycle == null ? undefined : String(event.lifecycle),
+      sessionId: String(session.id), sessionTitle: session.title == null ? undefined : String(session.title),
+      feedback_url: session.feedback_url, venueName: venue?.name == null ? undefined : String(venue.name),
+      title: root.title == null ? undefined : String(root.title),
+      description: root.description, pages,
     };
   }
 
-  const { data: rows, error } = await supabase
-    .from('evaluation_templates')
-    .select('*')
-    .eq('event_id', eventId)
-    .order('created_at', { ascending: false });
-
-  if (error) {
-    console.error('Evaluation template lookup failed:', { code: error.code, message: error.message });
-    throw Object.assign(new Error('Evaluation templates could not be loaded.'), { status: 503 });
-  }
-  if (!rows?.length) throw Object.assign(new Error('No evaluation template was found for this event.'), { status: 404 });
-
-  let candidates = rows as JsonRecord[];
-  if (options.sessionId) candidates = candidates.filter(row => sessionKey(row) === options.sessionId);
-  else if (options.legacySession === 'am' || options.legacySession === 'pm') {
-    const expectedType = `${options.legacySession}-eval`;
-    candidates = candidates.filter(row => String(row.session_type || '').toLowerCase() === expectedType);
-  }
-  if (!candidates.length) throw Object.assign(new Error('No evaluation template matches this event and session.'), { status: 404 });
-
-  const active = candidates.find(row => row.is_active === true);
-  if (!active) throw Object.assign(new Error('Evaluation is closed for this event or session.'), { status: 410 });
-
-  const { root, pages } = normalizePages(active.questions ?? active.pages ?? active.template, active);
-  if (!pages.length) throw Object.assign(new Error('The active evaluation template has no supported pages.'), { status: 404 });
-  const resolvedSessionId = options.sessionId || sessionKey(active) || undefined;
-  return {
-    id: String(active.id),
-    eventId,
-    event_id: eventId,
-    eventName: String(active.event_name ?? active.eventName ?? root.event_name ?? root.eventName ?? ''),
-    sessionId: resolvedSessionId,
-    sessionTitle: String(active.session_title ?? active.sessionTitle ?? root.session_title ?? root.sessionTitle ?? active.session_type ?? ''),
-    title: String(active.title ?? root.title ?? 'Event evaluation'),
-    description: active.description ?? root.description,
-    pages,
-    // Keep the legacy column for the isolated AM/PM persistence adapter.
-    session_type: active.session_type,
-    is_active: true,
-    open: true,
-    created_at: active.created_at,
-    respondentRoles: active.respondent_roles ?? root.respondent_roles,
-  };
+  throw Object.assign(new Error('An evaluation session ID or feedback URL is required.'), { status: 404 });
 }
 

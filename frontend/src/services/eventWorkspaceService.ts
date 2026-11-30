@@ -98,32 +98,49 @@ export const fetchWalkInEventForm = async (eventId: string) => {
 };
 
 export const fetchEvaluationWorkspaceForm = async (sessionId: string) => {
-  const response = await axios.get(`${API_URL}/event-workspace/forms/${encodeURIComponent(sessionId)}`, { params: { type: 'evaluation' } });
+  const response = await axios.get(`${API_URL}/event-workspace/forms/${encodeURIComponent(sessionId)}`, { params: { type: 'evaluation' }, headers: { 'Cache-Control': 'no-cache' } });
   const envelope: any = asRecord(response.data) || {};
   const wrapper = asRecord(envelope.data) || envelope;
   const nested = asRecord(wrapper.data);
   const source = nested ? { ...wrapper, ...nested } : wrapper;
   const template = asRecord(source.template) || asRecord(source.evaluation_template) || source;
+  const rootQuestions = Array.isArray(template.questions) ? template.questions : [];
+  const hasQuestionGroups = rootQuestions.some((question: any) => question && (Array.isArray(question.questions) || Array.isArray(question.sections)));
   const pagesSource = Array.isArray(source.pages) ? source.pages
     : Array.isArray(template.pages) ? template.pages
-      : Array.isArray(template.questions) ? [{ id: 'evaluation_page_1', title: template.title, description: template.description, questions: template.questions }]
-        : null;
+      : Array.isArray(template.sections) ? template.sections
+        : rootQuestions.length ? hasQuestionGroups ? rootQuestions : [{ ...template, questions: rootQuestions }]
+          : null;
   if (!pagesSource || pagesSource.some((page: any) => !page || typeof page !== 'object')) throw new Error('The evaluation form has an unsupported template structure.');
+  const flattenQuestions = (items: any[], pageIndex: number, path = 'question', inheritedShowIf?: unknown, inheritedRequired = false): any[] =>
+    (items || []).flatMap((item: any, questionIndex: number) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+      const currentPath = `${path}_${questionIndex + 1}`;
+      const showIf = item.showIf ?? item.show_if ?? inheritedShowIf;
+      const required = item.required ?? item.is_required ?? item.isRequired ?? inheritedRequired;
+      const children = Array.isArray(item.questions) ? item.questions : Array.isArray(item.sections) ? item.sections : null;
+      if (children) {
+        const header = item.title || item.description ? [{ id: item.id ?? `evaluation_group_${pageIndex + 1}_${currentPath}`, type: 'header', label: item.title ?? '', description: item.description ?? item.subtitle, required: false, ...(showIf ? { showIf } : {}) }] : [];
+        return [...header, ...flattenQuestions(children, pageIndex, currentPath, showIf, required)];
+      }
+      return [{
+        ...item,
+        id: item.id ?? item.key ?? item.name ?? `evaluation_${pageIndex + 1}_${currentPath}`,
+        label: item.label ?? item.title ?? item.header ?? item.prompt ?? '',
+        type: item.type ?? item.question_type ?? item.questionType ?? item.input_type ?? item.field_type ?? 'text',
+        required,
+        options: item.options ?? item.choices ?? [],
+        statements: item.statements ?? item.rows ?? [],
+        hasOther: item.hasOther ?? item.has_other ?? false,
+        ...(showIf ? { showIf } : {}),
+      }];
+    });
   const pages = pagesSource.map((page: any, pageIndex: number) => ({
     ...page,
     id: page.id ?? page.key ?? `evaluation_page_${pageIndex + 1}`,
     title: page.title ?? page.section_title ?? '',
     description: page.description ?? page.subtitle ?? '',
-    questions: (Array.isArray(page.questions) ? page.questions : []).map((question: any, questionIndex: number) => ({
-      ...question,
-      id: question.id ?? question.key ?? question.name ?? `evaluation_${pageIndex + 1}_${questionIndex + 1}`,
-      label: question.label ?? question.title ?? question.header ?? '',
-      type: question.type ?? question.input_type ?? 'text',
-      required: question.required ?? question.is_required ?? false,
-      options: question.options ?? question.choices ?? [],
-      statements: question.statements ?? question.rows ?? [],
-      hasOther: question.hasOther ?? question.has_other ?? false,
-    })),
+    questions: flattenQuestions(Array.isArray(page.questions) ? page.questions : Array.isArray(page.Questions) ? page.Questions : [], pageIndex),
   }));
   const data = {
     ...source,
@@ -134,12 +151,13 @@ export const fetchEvaluationWorkspaceForm = async (sessionId: string) => {
     sessionId: String(source.sessionId ?? source.session_id ?? template.sessionId ?? template.session_id ?? source.id ?? sessionId),
     title: source.title ?? template.title,
     description: source.description ?? template.description,
+    venueName: source.venueName ?? source.venue_name ?? template.venueName ?? template.venue_name,
     pages,
   };
   return { ...envelope, data };
 };
 
-export const submitEvaluationFeedback = async (eventId: string, payload: { session_id: string; email: string; answers: Record<string, unknown> }) => {
+export const submitEvaluationFeedback = async (eventId: string, payload: { session_id: string; checkin_id?: string; answers: Record<string, unknown> }) => {
   const response = await axios.post(`${API_URL}/event-workspace/${encodeURIComponent(eventId)}/submissions/feedback`, payload, { withCredentials: true });
   return { status: response.status, body: response.data };
 };
