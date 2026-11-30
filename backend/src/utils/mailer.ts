@@ -1,11 +1,11 @@
-import nodemailer from 'nodemailer';
+import nodemailer, { type Transporter } from 'nodemailer';
 import dotenv from 'dotenv';
 
 dotenv.config();
 
 interface SMTPAccount {
   email: string;
-  transporter: nodemailer.Transporter;
+  transporter: Transporter;
   isBlocked: boolean;
   blockedAt: number | null;
 }
@@ -102,7 +102,6 @@ async function sendMailWithRotation(options: {
     } catch (error: any) {
       lastError = error;
       console.warn('[Mailer] Sender failed; trying the next configured account.', {
-        account: account.email,
         code: String(error?.code || ''),
         responseCode: Number(error?.responseCode || 0) || undefined,
         diagnostic: Number(error?.responseCode) === 534
@@ -127,6 +126,7 @@ async function sendMailWithRotation(options: {
 const escapeHtml = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, character => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[character] as string));
+const cleanHeaderValue = (value: unknown) => String(value ?? '').replace(/[\r\n\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
 
 /** Sends a short-lived ownership code through the rotating SMTP pool. */
 export const sendEmailVerificationCode = async (email: string, code: string) => {
@@ -168,7 +168,7 @@ export const sendRegistrationEmail = async (
   const text = `Registration confirmed\n\nHello ${name},\nYour registration for ${eventName} is confirmed.\n${textRoleLine}\nSchedule and venue\n${textSessions}\n\nWe look forward to seeing you.`;
 
   try {
-    await sendMailWithRotation({ to: email, subject: `${eventName} — Registration Confirmed`, html, text });
+    await sendMailWithRotation({ to: email, subject: `${cleanHeaderValue(eventName)} — Registration Confirmed`, html, text });
     return true;
   } catch (error: any) {
     console.warn('[Mailer] Registration confirmation could not be sent.', {

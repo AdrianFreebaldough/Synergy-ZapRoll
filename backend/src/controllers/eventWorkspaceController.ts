@@ -144,7 +144,7 @@ export const getEventWorkspaceConfig = async (req: Request, res: Response) => {
     }
     return sendUpstreamResponse(res, result);
   } catch (error) {
-    console.error('ZapRoll event config request failed:', error);
+    console.error('ZapRoll event config request failed.', { code: String((error as any)?.code || 'UPSTREAM_ERROR') });
     return res.status(503).json({ message: 'Unable to reach the registration service.' });
   }
 };
@@ -153,8 +153,8 @@ export const checkEventParticipantDuplicate = async (req: Request, res: Response
   res.setHeader('Cache-Control', 'no-store');
   const eventId = String(req.params.eventId || '');
   if (!UUID_PATTERN.test(eventId)) return res.status(400).json({ message: 'Invalid event ID.' });
-  const studentNumber = String(req.query.studentNumber || '').trim();
-  const email = String(req.query.email || '').trim().toLowerCase();
+  const studentNumber = String(req.body?.studentNumber || '').trim();
+  const email = String(req.body?.email || '').trim().toLowerCase();
   if (!studentNumber && !EMAIL_PATTERN.test(email)) return res.status(400).json({ message: 'Enter a student number or valid email address.' });
   try {
     const result = await findEventParticipantDuplicate({ eventId, studentNumber, email });
@@ -165,7 +165,7 @@ export const checkEventParticipantDuplicate = async (req: Request, res: Response
         : 'This email is already registered for this event.' } : {}),
     });
   } catch (error) {
-    console.error('Participant duplicate lookup failed:', { code: (error as any)?.code, message: (error as Error)?.message });
+    console.error('Participant duplicate lookup failed.', { code: String((error as any)?.code || 'DB_ERROR') });
     return res.status(503).json({ message: 'Unable to check this participant right now.' });
   }
 };
@@ -523,7 +523,7 @@ export const getEventWorkspaceRoleForm = async (req: Request, res: Response) => 
   } catch (error) {
     const status = Number((error as any)?.status);
     if (status >= 400 && status <= 599) return res.status(status).json({ message: (error as Error).message });
-    console.error(type === 'attendance' ? 'Attendance schedule form request failed:' : 'ZapRoll role form request failed:', error);
+    console.error(type === 'attendance' ? 'Attendance schedule form request failed.' : 'ZapRoll role form request failed.', { code: String((error as any)?.code || 'UPSTREAM_ERROR') });
     return res.status(503).json({ message: 'Unable to reach the registration service.' });
   }
 };
@@ -977,11 +977,7 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
     if (!template) return res.status(502).json({ message: 'ZapRoll returned an unsupported registration template structure.' });
     if (usedConfigForm && !template.data.eventId) template.data.eventId = eventId;
     if (template?.data?.eventId !== eventId || ((!usedConfigForm || usedRoleDatabaseForm) && template?.data?.roleId !== roleId)) {
-      console.error('Selected registration template identity mismatch:', {
-        source: usedRoleDatabaseForm ? 'database' : usedConfigForm ? 'event config' : 'ZapRoll role form',
-        eventMatches: template?.data?.eventId === eventId,
-        roleMatches: template?.data?.roleId === roleId,
-      });
+      console.error('Selected registration template identity mismatch.', { operation: usedRoleDatabaseForm ? 'database template' : usedConfigForm ? 'event config template' : 'upstream template' });
       return res.status(400).json({ message: 'The participant category form does not match this event.' });
     }
     failureStage = 'hydrate registration session choices';
@@ -1054,17 +1050,28 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
         ? Number(selectedRole.registration_capacity)
         : null,
     });
-    const emailSent = await sendParticipantRegistrationConfirmation({
+    const emailTask = sendParticipantRegistrationConfirmation({
         eventId,
         fallbackEventName: String(event.name || ''),
         email,
         fullName,
         roleCategory: String(metadata.participant_category || selectedRole.name),
         metadata,
-      });
+      }).catch(() => false);
+    try {
+      if (process.env.VERCEL) {
+        const { waitUntil } = await import('@vercel/functions');
+        waitUntil(emailTask);
+      } else {
+        void emailTask;
+      }
+    } catch (emailSchedulingError) {
+      console.warn('Registration email could not be scheduled.', { code: String((emailSchedulingError as any)?.code || 'EMAIL_SCHEDULING_ERROR') });
+      void emailTask;
+    }
     return res.status(saved.created ? 201 : 200).json({
       message: saved.created ? 'Pre-registration received.' : 'This participant is already registered.',
-      data: { registration_id: saved.id, created: saved.created, email_sent: emailSent },
+      data: { registration_id: saved.id, created: saved.created, email_queued: true },
     });
   } catch (error) {
     const databaseError = error as any;
@@ -1092,21 +1099,7 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
     // unique-key values before they reach runtime logs.
     const operation = String(databaseError?.operation || failureStage);
     const code = String(databaseError?.code || 'UNCLASSIFIED_REGISTRATION_ERROR');
-    const redact = (value: unknown) => String(value || '')
-      .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[redacted-email]')
-      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi, '[redacted-id]')
-      .replace(/\b\d{2}-\d{4}\b/g, '[redacted-student-number]')
-      .replace(/\b(?:\+?63|0)9\d{9}\b/g, '[redacted-phone]')
-      .replace(/Failing row contains \([^\r\n]*\)/gi, 'Failing row contains ([redacted])')
-      .replace(/Key \(([^)]+)\)=\([^)]+\)/g, 'Key ($1)=([redacted])')
-      .slice(0, 1200);
-    console.error('Pre-registration request failed:', {
-      operation,
-      code,
-      message: redact(databaseError?.message),
-      details: redact(databaseError?.details),
-      hint: redact(databaseError?.hint),
-    });
+    console.error('Pre-registration request failed.', { operation, code });
     return res.status(503).json({
       message: `Unable to complete registration during ${operation}. Reference: ${code}.`,
       database_error: { code, operation },

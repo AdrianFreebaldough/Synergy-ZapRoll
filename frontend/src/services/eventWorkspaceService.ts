@@ -55,9 +55,9 @@ function normalizeRegistrationPages(pages: any[]): any[] {
 }
 
 export const checkEventParticipantDuplicate = async (eventId: string, identity: { studentNumber?: string; email?: string }) => {
-  const response = await axios.get<{ exists: boolean; matchedBy?: 'student_number' | 'email'; message?: string }>(
+  const response = await axios.post<{ exists: boolean; matchedBy?: 'student_number' | 'email'; message?: string }>(
     `${API_URL}/event-workspace/${encodeURIComponent(eventId)}/participants/check-duplicate`,
-    { params: identity },
+    identity,
   );
   return response.data;
 };

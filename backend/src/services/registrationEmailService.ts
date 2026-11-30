@@ -54,7 +54,7 @@ export async function sendParticipantRegistrationConfirmation(input: {
 
     const chosenIds = selectedSessionIds(input.metadata);
     let sessionQuery = attendanceSupabase.from('event_schedule')
-      .select('*').eq('event_id', input.eventId).order('starts_at');
+      .select('id,title,venue_id,starts_at,ends_at').eq('event_id', input.eventId).order('starts_at');
     if (chosenIds.length) sessionQuery = sessionQuery.in('id', chosenIds);
     let { data: schedules, error: scheduleError } = await sessionQuery;
     if (scheduleError) {
@@ -63,7 +63,7 @@ export async function sendParticipantRegistrationConfirmation(input: {
     }
     if (!schedules?.length && chosenIds.length) {
       const fallback = await attendanceSupabase.from('event_schedule')
-        .select('*').eq('event_id', input.eventId).order('starts_at');
+        .select('id,title,venue_id,starts_at,ends_at').eq('event_id', input.eventId).order('starts_at');
       if (fallback.error) console.warn('[RegistrationEmail] Event schedule fallback unavailable.', { code: String(fallback.error.code || 'DB_ERROR') });
       else schedules = fallback.data;
     }
@@ -72,7 +72,7 @@ export async function sendParticipantRegistrationConfirmation(input: {
     const venuesById = new Map<string, any>();
     if (venueIds.length) {
       const { data: venues, error: venueError } = await attendanceSupabase.from('event_venues')
-        .select('*').in('id', venueIds);
+        .select('id,name,location,address,address_line,building,room').in('id', venueIds);
       if (venueError) console.warn('[RegistrationEmail] Venue details unavailable.', { code: String(venueError.code || 'DB_ERROR') });
       for (const venue of venues || []) venuesById.set(String(venue.id), venue);
     }

@@ -139,7 +139,7 @@ export async function resolveAttendanceForm(sessionId: string, expectedEventId?:
     .eq('id', sessionId)
     .maybeSingle();
   if (scheduleError) {
-    console.error('Attendance schedule lookup failed:', { code: scheduleError.code, message: scheduleError.message });
+    console.error('Attendance schedule lookup failed.', { code: String(scheduleError.code || 'DB_ERROR') });
     throw Object.assign(new Error('Unable to load this session from the schedule database.'), { status: 503 });
   }
   if (!schedule || String(schedule.id) !== sessionId || !attendanceUrlReferencesSession(schedule.attendance_url, sessionId)) {
@@ -181,8 +181,8 @@ export async function resolveAttendanceForm(sessionId: string, expectedEventId?:
       ? attendanceSupabase.from('event_venues').select('*').eq('id', schedule.venue_id).maybeSingle()
       : Promise.resolve({ data: null, error: null } as any),
   ]);
-  if (eventError) console.warn('Attendance event details lookup failed:', { code: eventError.code, message: eventError.message });
-  if (venueError) console.warn('Attendance venue lookup failed:', { code: venueError.code, message: venueError.message });
+  if (eventError) console.warn('Attendance event details lookup failed.', { code: String(eventError.code || 'DB_ERROR') });
+  if (venueError) console.warn('Attendance venue lookup failed.', { code: String(venueError.code || 'DB_ERROR') });
 
   return {
     data: {

@@ -105,7 +105,7 @@ export const verifyEventEvaluationEligibility = async (req: Request, res: Respon
     setCookie(res, id);
     return res.status(200).json({ verified: true, registration_id: registration.id, full_name: registration.full_name, session_type: sessionType });
   } catch (error: any) {
-    console.error('Evaluation eligibility adapter failed:', { code: error.code, message: error.message });
+    console.error('Evaluation eligibility adapter failed.', { code: String(error?.code || 'EVALUATION_ERROR') });
     return res.status(503).json({ message: 'Evaluation eligibility could not be verified.' });
   }
 };
@@ -227,7 +227,7 @@ export const submitEventEvaluationResponse = async (req: Request, res: Response)
     res.setHeader('Set-Cookie', `${COOKIE}=; HttpOnly; SameSite=${process.env.NODE_ENV === 'production' ? 'None' : 'Lax'}; Path=/api/events; Max-Age=0${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`);
     return res.status(201).json({ message: 'Evaluation submitted successfully.', data: result });
   } catch (error: any) {
-    console.error('Evaluation submission adapter failed:', { code: error.code, message: error.message });
+    console.error('Evaluation submission adapter failed.', { code: String(error?.code || 'EVALUATION_ERROR') });
     return res.status(503).json({ message: 'Evaluation response could not be saved.' });
   }
 };
