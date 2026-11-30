@@ -700,6 +700,8 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
     const identity = [id, question.field, question.name, question.label, question.type, question.subtype, question.input_type, question.inputType]
       .filter(Boolean).join(' ').toLowerCase().replace(/[\s-]+/g, '_');
     const value = String(metadata[id]).trim();
+    const isStudentNumber = /student.?number|student.?id/.test(identity);
+    if (isStudentNumber && /^(?:na|n\/a)$/i.test(value)) continue;
     const isPhone = /(?:^|_)(?:contact_number|mobile(?:_number)?|phone(?:_number)?|telephone|tel)(?:$|_)/.test(identity)
       || /(?:^|\s)(?:tel|phone|mobile|telephone)(?:$|\s)/.test(identity);
     const isEmail = normalized(question.type) === 'email' || normalized(question.subtype) === 'email' || /email/.test(identity);
