@@ -3,6 +3,7 @@ import { FormProvider, useForm } from 'react-hook-form';
 import { useParams, useSearchParams } from 'react-router-dom';
 import LoadingButton from '../components/ui/LoadingButton';
 import DynamicQuestionRenderer from '../components/forms/DynamicQuestionRenderer';
+import { normalizeParticipantName, normalizeParticipantNameAnswers } from '../utils/participantNames';
 import {
   checkEventParticipantDuplicate,
   fetchEventPreRegistrationConfig,
@@ -245,7 +246,8 @@ const PublicPreRegistrationPage: React.FC = () => {
     submissionLock.current = true;
     setSubmissionError('');
     setSubmissionFields({});
-    const fullName = String(answersData.full_name || '').trim();
+    const submittedAnswers = normalizeParticipantNameAnswers(answersData, questions);
+    const fullName = normalizeParticipantName(submittedAnswers.full_name);
     const email = String(answersData.email || '').trim().toLowerCase();
     if (!selectedRole || !roleForm) { setSubmissionError('The registration template must identify a participant category.'); submissionLock.current = false; return; }
     const submittedDuplicateValue = String(answersData[duplicateFieldId] || '').trim();
@@ -258,16 +260,16 @@ const PublicPreRegistrationPage: React.FC = () => {
     setSubmissionBusy(true);
     try {
       const metadata: Record<string, unknown> = {};
-      for (const [key, value] of Object.entries(answersData)) {
+      for (const [key, value] of Object.entries(submittedAnswers)) {
         if (['full_name', 'email', 'role_id'].includes(key) || isEmpty(value)) continue;
         const question = questions.find(item => item.id === key);
         const otherParent = key.endsWith('_other') ? questions.find(item => `${item.id}_other` === key) : undefined;
         if (!question && !otherParent) continue;
         const owningQuestion = question || otherParent;
         const condition = owningQuestion?.showIf ?? (owningQuestion as any)?.show_if;
-        if (condition && answersData[String(condition.questionId ?? condition.question_id ?? '')] !== (condition.equals ?? condition.value)) continue;
+        if (condition && submittedAnswers[String(condition.questionId ?? condition.question_id ?? '')] !== (condition.equals ?? condition.value)) continue;
         if (otherParent) {
-          const choice = answersData[otherParent.id];
+          const choice = submittedAnswers[otherParent.id];
           const selectedOther = Array.isArray(choice)
             ? choice.some(item => String(item).trim().toLowerCase() === 'other')
             : String(choice || '').trim().toLowerCase() === 'other';
@@ -276,8 +278,8 @@ const PublicPreRegistrationPage: React.FC = () => {
         metadata[key] = /^(student_number|.*(?:contact|phone|mobile|telephone).*)$/i.test(key) ? String(value) : value;
       }
       metadata.participant_category = selectedCategory?.value || categoryAnswer || selectedRole.name;
-      if (studentNumberQuestion?.id && !isEmpty(answersData[studentNumberQuestion.id])) {
-        metadata.student_number = String(answersData[studentNumberQuestion.id]).trim();
+      if (studentNumberQuestion?.id && !isEmpty(submittedAnswers[studentNumberQuestion.id])) {
+        metadata.student_number = String(submittedAnswers[studentNumberQuestion.id]).trim();
       }
       const privacyQuestion = questions.find(question => question.id === 'privacy_acknowledgment');
       const consent = canonicalConsent(privacyQuestion, metadata.privacy_acknowledgment);

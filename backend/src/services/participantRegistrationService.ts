@@ -13,6 +13,23 @@ export interface ParticipantRegistrationInput {
 }
 
 export const normalizeParticipantStudentNumber = (value: unknown) => String(value ?? '').trim().toUpperCase().replace(/[\s-]+/g, '');
+export const normalizeParticipantName = (value: unknown) => String(value ?? '').trim().replace(/\s+/g, ' ').toUpperCase();
+
+export const isParticipantNameField = (field: unknown) => {
+  const normalized = String(field ?? '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const compact = normalized.replace(/_/g, '');
+  return /^(?:(?:full|first|middle|last|given|family|participant|student)?name)$/.test(compact)
+    || /(?:^|_)(?:name|surname|suffix)(?:_|$)/.test(normalized);
+};
+
+export function normalizeParticipantNameFields(value: unknown): any {
+  if (Array.isArray(value)) return value.map(normalizeParticipantNameFields);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+    key,
+    isParticipantNameField(key) && typeof item === 'string' ? normalizeParticipantName(item) : normalizeParticipantNameFields(item),
+  ]));
+}
 
 async function runDatabaseQuery<T extends { error: any }>(operation: string, query: PromiseLike<T>): Promise<T> {
   try {
@@ -71,12 +88,14 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
     throw Object.assign(new Error('Registration database is not configured. Set SUPABASE_SERVICE_ROLE_KEY.'), { status: 503 });
   }
 
+  const fullName = normalizeParticipantName(input.fullName);
+  const metadata = normalizeParticipantNameFields(input.metadata) as Record<string, unknown>;
   const { data: role, error: roleError } = await runDatabaseQuery('participant role lookup', attendanceSupabase.from('event_roles')
     .select('id,name').eq('id', input.roleId).eq('event_id', input.eventId).maybeSingle());
   if (roleError) throw roleError;
   if (!role) throw Object.assign(new Error('The selected participant category is not configured for this event.'), { status: 400, operation: 'participant role lookup' });
   const isStudent = /student/i.test(String(role?.name || ''));
-  const studentNumber = String(input.metadata?.student_number ?? '').trim();
+  const studentNumber = String(metadata.student_number ?? '').trim();
   const duplicate = await findEventParticipantDuplicate({
     eventId: input.eventId,
     ...(isStudent && studentNumber ? { studentNumber } : { email: input.email }),
@@ -92,7 +111,7 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
     .select('id, metadata')
     .eq('event_id', input.eventId)
     .eq('role_id', input.roleId)
-    .eq('email', input.email)
+    .ilike('email', input.email.trim())
     .limit(1)
     .maybeSingle());
 
@@ -101,17 +120,18 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
   const priorMetadata = existing?.metadata && typeof existing.metadata === 'object' && !Array.isArray(existing.metadata)
     ? existing.metadata as Record<string, unknown>
     : {};
+  const participantMetadata = normalizeParticipantNameFields({ ...priorMetadata, ...metadata, full_name: fullName });
   const configuredSource = String(input.source || '').trim().toLowerCase();
   const row = {
     event_id: input.eventId,
     role_id: input.roleId,
     email: input.email || null,
-    full_name: input.fullName || null,
+    full_name: fullName || null,
     // This service only creates pre-registrations. Walk-ins are saved through
     // their own atomic flow, so never let a stale deployment env value violate
     // event_participants_source_check here.
     source: configuredSource === PRE_REGISTRATION_SOURCE ? configuredSource : PRE_REGISTRATION_SOURCE,
-    metadata: { ...priorMetadata, ...input.metadata },
+    metadata: participantMetadata,
   };
 
   if (existing?.id) {

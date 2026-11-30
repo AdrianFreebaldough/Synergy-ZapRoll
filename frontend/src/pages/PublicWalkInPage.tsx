@@ -4,6 +4,7 @@ import { useParams, useSearchParams } from 'react-router-dom';
 import LoadingButton from '../components/ui/LoadingButton';
 import { fetchAttendanceForm, fetchWalkInEventForm, submitAttendanceCheckIn } from '../services/eventWorkspaceService';
 import DynamicQuestionRenderer from '../components/forms/DynamicQuestionRenderer';
+import { isParticipantNameField, normalizeParticipantName, normalizeParticipantNameAnswers } from '../utils/participantNames';
 
 type AnyRecord = Record<string, any>;
 type WalkInValues = { session_id: string; full_name: string; email: string; role_id: string; category: string; metadata: Record<string, unknown>; [key: string]: any };
@@ -144,7 +145,7 @@ const PublicWalkInPage: React.FC = () => {
       ? (category?.student ? (config?.roles || []).find((role: AnyRecord) => String(role.name).toLowerCase() === 'student') : (config?.roles || []).find((role: AnyRecord) => String(role.name).toLowerCase() === String(category?.role || '').toLowerCase()))
       : selectedRole;
     if (!session || !resolvedRole) { setPageError('Choose an available session and participant category.'); return; }
-    const metadata: Record<string, unknown> = { ...(values.metadata || {}) };
+    const metadata: Record<string, unknown> = normalizeParticipantNameAnswers({ ...(values.metadata || {}) });
     if (summit) {
       metadata.participant_category = category?.label;
       if (category?.student) metadata.student_program = category.program;
@@ -158,18 +159,18 @@ const PublicWalkInPage: React.FC = () => {
         return !condition || allValues[String(condition.questionId ?? condition.question_id ?? '')] === (condition.equals ?? condition.value);
       });
       const visibleIds = new Set(visibleQuestions.flatMap((question: AnyRecord) => question.hasOther ? [String(question.id), `${question.id}_other`] : [String(question.id)]));
-      const answers = Object.fromEntries(Object.entries(allValues).filter(([key]) => visibleIds.has(key)));
+      const answers = normalizeParticipantNameAnswers(Object.fromEntries(Object.entries(allValues).filter(([key]) => visibleIds.has(key))), visibleQuestions);
       const result = await submitAttendanceCheckIn(eventId, {
         session_id: values.session_id,
         checkin_mode: 'walk-in',
         email: values.email.trim(),
-        full_name: values.full_name.trim(),
+        full_name: normalizeParticipantName(values.full_name),
         role_id: resolvedRole.id,
         metadata,
         ...(Object.keys(answers).length ? { answers } : {}),
       });
       const data = result.body?.data;
-      const saved: Receipt = { sessionId: values.session_id, id: String(data?.checkin_id || ''), time: String(data?.checked_in_at || ''), created: data?.created === true, title: session.title, name: values.full_name };
+      const saved: Receipt = { sessionId: values.session_id, id: String(data?.checkin_id || ''), time: String(data?.checked_in_at || ''), created: data?.created === true, title: session.title, name: normalizeParticipantName(values.full_name) };
       if (!saved.id || !Number.isFinite(Date.parse(saved.time))) throw new Error('The check-in response did not include a valid receipt.');
       try { window.localStorage.setItem(receiptKey(saved.sessionId), JSON.stringify({ checkin_id: saved.id, checked_in_at: saved.time, participant_name: saved.name, session_title: saved.title })); } catch { /* Keep the receipt visible in memory. */ }
       setReceipt(saved);
@@ -180,6 +181,8 @@ const PublicWalkInPage: React.FC = () => {
       setPageError(body.message || 'Unable to submit walk-in check-in. Please try again.');
     }
   };
+
+  const fullNameRegistration = methods.register('full_name', { required: 'Full name is required.' });
 
   if (status === 'loading') return <div className="glass-card mx-auto max-w-3xl p-6">Loading walk-in form…</div>;
   if (status === 'closed') return <div className="glass-card mx-auto max-w-3xl p-6" role="status"><h1 className="text-xl font-bold text-white">Walk-in check-in is closed.</h1></div>;
@@ -194,14 +197,14 @@ const PublicWalkInPage: React.FC = () => {
     {!config?.sessions?.length ? <p className="mt-5 text-app-text-secondary">No sessions are currently accepting check-ins.</p> : <FormProvider {...methods}><form className="mt-5 space-y-5" onSubmit={handleSubmit(submit)} noValidate>
       <label className="block space-y-1 text-sm text-white">Session *<select className="w-full glass-input px-3 py-2" {...register('session_id', { required: true })}><option value="">Select an open session</option>{config.sessions.map((item: AnyRecord) => <option key={item.id} value={item.id} disabled={item.full}>{item.title}{item.venue ? ` · ${item.venue}` : ''}{item.full ? ' · Full' : item.remainingSeats !== null && item.remainingSeats !== undefined ? ` · ${item.remainingSeats} seats remaining` : ''}</option>)}</select>{fieldErrors.session_id && <span role="alert" className="text-xs text-app-danger">{fieldErrors.session_id}</span>}</label>
       {session?.full && <p role="alert" className="text-sm text-app-danger">This session is full.</p>}
-      <label className="block space-y-1 text-sm text-white">Full name *<input className="w-full glass-input px-3 py-2" {...register('full_name', { required: 'Full name is required.' })} /></label>
+      <label className="block space-y-1 text-sm text-white">Full name *<input className="w-full glass-input px-3 py-2" {...fullNameRegistration} onChange={event => { event.currentTarget.value = event.currentTarget.value.toUpperCase(); void fullNameRegistration.onChange(event); }} onBlur={event => { void fullNameRegistration.onBlur(event); const normalized = normalizeParticipantName(event.currentTarget.value); event.currentTarget.value = normalized; methods.setValue('full_name', normalized, { shouldDirty: true, shouldValidate: true }); }} /></label>
       <label className="block space-y-1 text-sm text-white">Email *<input type="email" className="w-full glass-input px-3 py-2" {...register('email', { required: 'Email is required.', pattern: { value: /^[^\s@]+@[^\s@]+\.[^\s@]+$/, message: 'Enter a valid email address.' } })} /></label>
       {summit ? <>
         <label className="block space-y-1 text-sm text-white">Participant category *<select className="w-full glass-input px-3 py-2" {...register('category', { required: true, onChange: () => methods.setValue('metadata', {}) })}><option value="">Select a category</option>{SUMMIT_CATEGORIES.map(item => <option key={item.label} value={item.label} disabled={!item.student && !(config?.roles || []).some((role: AnyRecord) => String(role.name).toLowerCase() === String(item.role).toLowerCase())}>{item.label}</option>)}</select></label>
         {category?.label === 'Other' && <label className="block space-y-1 text-sm text-white">Please specify *<input className="w-full glass-input px-3 py-2" {...register('metadata.participant_category_other', { required: true })} /></label>}
       </> : <label className="block space-y-1 text-sm text-white">Participant category *<select className="w-full glass-input px-3 py-2" {...register('role_id', { required: true, onChange: () => methods.setValue('metadata', {}) })}><option value="">Select a category</option>{config.roles.map((role: AnyRecord) => <option key={role.id} value={role.id}>{role.name}</option>)}</select></label>}
       {category?.student && !config?.roles?.some((role: AnyRecord) => role.name === 'Student') && <p role="alert" className="text-sm text-app-danger">The Student participant role is unavailable.</p>}
-      {selectedRole && metadataFields.map(field => { const required = field.required || Boolean(summit && category?.student && field.id === 'student_number'); return <label key={field.id} className="block space-y-1 text-sm text-white">{field.id.replace(/_/g, ' ')}{required && ' *'}{field.options.length ? <select className="w-full glass-input px-3 py-2" {...register(`metadata.${field.id}`, { required })}><option value="">Select an option</option>{field.options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select> : <input className="w-full glass-input px-3 py-2" {...register(`metadata.${field.id}`, { required })} />}{fieldErrors[field.id] && <span role="alert" className="text-xs text-app-danger">{fieldErrors[field.id]}</span>}</label>; })}
+      {selectedRole && metadataFields.map(field => { const required = field.required || Boolean(summit && category?.student && field.id === 'student_number'); const nameField = isParticipantNameField(field.id); const fieldRegistration = register(`metadata.${field.id}`, { required }); return <label key={field.id} className="block space-y-1 text-sm text-white">{field.id.replace(/_/g, ' ')}{required && ' *'}{field.options.length ? <select className="w-full glass-input px-3 py-2" {...fieldRegistration}><option value="">Select an option</option>{field.options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select> : <input className="w-full glass-input px-3 py-2" {...fieldRegistration} onChange={event => { if (nameField) event.currentTarget.value = event.currentTarget.value.toUpperCase(); void fieldRegistration.onChange(event); }} onBlur={event => { void fieldRegistration.onBlur(event); if (nameField) { const normalized = normalizeParticipantName(event.currentTarget.value); event.currentTarget.value = normalized; methods.setValue(`metadata.${field.id}`, normalized, { shouldDirty: true, shouldValidate: true }); } }} />}{fieldErrors[field.id] && <span role="alert" className="text-xs text-app-danger">{fieldErrors[field.id]}</span>}</label>; })}
       {category?.student && !metadataFields.some(field => field.id === 'student_number') && <label className="block space-y-1 text-sm text-white">Student number *<input className="w-full glass-input px-3 py-2" {...register('metadata.student_number', { required: true })} /></label>}
       {(sessionForm?.pages || []).map((page: AnyRecord) => <section key={page.id || page.title} className="space-y-4 border-t border-white/10 pt-4">{page.title && <h2 className="text-base font-semibold text-white">{page.title}</h2>}{page.description && <p className="text-sm text-app-text-secondary">{page.description}</p>}{(page.questions || []).map((question: AnyRecord) => <div key={question.id}><DynamicQuestionRenderer question={question as any} />{fieldErrors[question.id] && <p role="alert" className="mt-1 text-xs text-app-danger">{fieldErrors[question.id]}</p>}</div>)}</section>)}
       <LoadingButton type="submit" isLoading={isSubmitting} loadingText="Submitting…">CHECK IN</LoadingButton>
