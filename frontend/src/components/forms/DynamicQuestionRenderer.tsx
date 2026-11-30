@@ -52,6 +52,7 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
       if ((raw === undefined || raw === null || (typeof raw === 'string' && !raw.trim()) || (Array.isArray(raw) && raw.length === 0)) && question.required) return 'This field is required.';
       if (raw === undefined || raw === null || raw === '') return true;
       const text = String(raw).trim();
+      if (isStudentNumber && /^(?:na|n\/a)$/i.test(text)) return true;
       if (isPhone && !/^\d{11}$/.test(text)) return 'Enter an 11-digit contact number.';
       if (isEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text)) return 'Enter a valid email address.';
       if (Number.isFinite(minLength) && minLength > 0 && text.length < minLength) return `Enter at least ${minLength} characters.`;
@@ -93,7 +94,18 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
         const digits = event.currentTarget.value.replace(/\D/g, '').slice(0, 11);
         event.currentTarget.value = digits;
       } else if (isStudentNumber) {
-        event.currentTarget.value = event.currentTarget.value.slice(0, 7);
+        const rawValue = event.currentTarget.value;
+        const trimmedValue = rawValue.trim();
+        if (/^\d/.test(trimmedValue)) {
+          const prefix = trimmedValue.slice(0, 2);
+          const remainder = trimmedValue.slice(2);
+          const formattedValue = trimmedValue.includes('-')
+            ? `${prefix}${remainder.replace(/^-{2,}/, '-')}`
+            : remainder ? `${prefix}-${remainder}` : trimmedValue;
+          event.currentTarget.value = formattedValue.slice(0, 7);
+        } else {
+          event.currentTarget.value = rawValue.slice(0, 7);
+        }
       }
       void registration.onChange(event);
     }} />}{fieldError && <span role="alert" className="block text-xs font-normal text-app-danger">{fieldError}</span>}</label>;
