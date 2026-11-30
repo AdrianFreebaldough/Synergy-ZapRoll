@@ -14,6 +14,7 @@ const SESSION_TTL_MS = 60 * 60 * 1000;
 const OTP_COOLDOWN_MS = 60 * 1000;
 // ZapRoll role UUIDs are UUID-shaped but may not carry RFC 4122 version/variant nibbles.
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CCS_SUMMIT_EVENT_ID = 'dd191aad-6220-4683-96e0-c82e051acb9c';
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 interface VerificationSession {
@@ -181,13 +182,13 @@ function parseJsonValue(value: unknown): any {
   catch { return value; }
 }
 
-function flattenRegistrationQuestions(items: unknown[], pageIndex: number, path = 'q', inheritedShowIf?: unknown, inheritedRequired = false): any[] {
+function flattenRegistrationQuestions(items: unknown[], pageIndex: number, path = 'q', inheritedShowIf?: unknown): any[] {
   return (items || []).flatMap((value, index) => {
     const item = asRecord(parseJsonValue(value));
     if (!item) return [];
     const currentPath = `${path}_${index + 1}`;
     const showIf = item.showIf ?? item.show_if ?? inheritedShowIf;
-    const required = item.required ?? item.is_required ?? item.isRequired ?? inheritedRequired;
+    const required = item.required ?? item.is_required ?? item.isRequired ?? false;
     const children = Array.isArray(item.questions) ? item.questions : Array.isArray(item.sections) ? item.sections : null;
     if (children) {
       const heading = item.title || item.description ? [{
@@ -195,7 +196,7 @@ function flattenRegistrationQuestions(items: unknown[], pageIndex: number, path 
         type: 'header', label: item.title ?? '', description: item.description ?? item.subtitle,
         required: false, ...(showIf ? { showIf } : {}),
       }] : [];
-      return [...heading, ...flattenRegistrationQuestions(children, pageIndex, currentPath, showIf, required)];
+      return [...heading, ...flattenRegistrationQuestions(children, pageIndex, currentPath, showIf)];
     }
     return [{
       ...item,
@@ -223,7 +224,7 @@ function normalizeSessionLabel(value: unknown) {
 }
 
 function isSessionOptOutLabel(value: unknown) {
-  return /\b(?:not attending|no session|not participating|opt[ -]?out)\b/i.test(normalizeSessionLabel(value));
+  return /^(?:none|not attending(?: day [1-3])?|no session|not participating|opt[ -]?out)$/.test(normalizeSessionLabel(value));
 }
 
 function sessionChoiceForSchedule(choice: any, schedules: any[]) {
@@ -305,7 +306,7 @@ async function hydrateRegistrationSessionOptions(eventId: string, pages: any[], 
         ? candidate
         : candidate?.label ?? candidate?.name ?? candidate?.title ?? candidate?.value ?? '');
       if (isOpeningSessionsGroupChoice(label)) return { value: String(candidate?.value ?? label), label };
-      if (/^day_3_session_id$/i.test(String(question.id)) && isSessionOptOutLabel(label)) {
+      if (/^day_[123]_session_id$/i.test(String(question.id)) && isSessionOptOutLabel(label)) {
         return { value: String(candidate?.value ?? label), label };
       }
       const schedule = sessionChoiceForSchedule(candidate, schedules || []);
@@ -578,7 +579,7 @@ function collectTemplateQuestionNodes(template: unknown): any[] {
     if (!node || typeof node !== 'object') return;
     if (Array.isArray(node.questions)) {
       for (const question of node.questions) {
-        if (question && typeof question === 'object' && (question.id || question.field || question.name)) questions.push(question);
+        if (question && typeof question === 'object' && !Array.isArray(question.questions) && (question.id || question.field || question.name)) questions.push(question);
         visit(question);
       }
     }
@@ -595,17 +596,37 @@ function normalizeNamedAnswers(answers: unknown, template: unknown): Record<stri
   const normalized = normalizeParticipantNameFields(answers && typeof answers === 'object' && !Array.isArray(answers) ? answers : {}) as Record<string, unknown>;
   for (const question of collectTemplateQuestionNodes(template)) {
     const id = String(question.id || question.field || question.name || '');
+    if (!id) continue;
+    if (!questionIsVisible(question, normalized)) {
+      delete normalized[id];
+      delete normalized[`${id}_other`];
+      continue;
+    }
     if (id && isParticipantNameQuestion(question) && typeof normalized[id] === 'string') {
       normalized[id] = normalizeParticipantName(normalized[id]);
     }
+    if (question.required !== true && isEmpty(normalized[id])) delete normalized[id];
+    if (question.hasOther && isEmpty(normalized[`${id}_other`])) delete normalized[`${id}_other`];
   }
   return normalized;
 }
 
-function requiredFieldIds(value: unknown): string[] {
-  if (Array.isArray(value)) return value.map(item => typeof item === 'string' ? item : String((item as any)?.id || (item as any)?.field || (item as any)?.key || (item as any)?.name || '')).filter(Boolean);
-  if (value && typeof value === 'object') return Object.entries(value).filter(([, required]) => Boolean(required)).map(([id]) => id);
-  return [];
+function validateTemplateRequiredAnswers(answers: Record<string, unknown>, template: unknown) {
+  const errors: Record<string, string> = {};
+  for (const question of collectTemplateQuestionNodes(template)) {
+    const id = String(question.id || question.field || question.name || '');
+    if (!id || question.required !== true || normalized(question.type) === 'header' || !questionIsVisible(question, answers)) continue;
+    const value = answers[id];
+    if (isEmpty(value)) {
+      errors[id] = `${question.label || id} is required.`;
+      continue;
+    }
+    if (normalized(question.type) === 'likert' && Array.isArray(question.statements)) {
+      const response = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+      if (question.statements.some((_: unknown, index: number) => isEmpty(response[String(index)]))) errors[id] = 'Answer each statement.';
+    }
+  }
+  return errors;
 }
 
 function questionIsVisible(question: any, answers: Record<string, unknown>) {
@@ -633,6 +654,7 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
     ? normalizeParticipantNameFields(sourceMetadata) as Record<string, unknown>
     : {};
   const questions = collectQuestions(template.data.pages);
+  const isSummit = String(template?.data?.eventId || '').toLowerCase() === CCS_SUMMIT_EVENT_ID;
   for (const question of questions) {
     const id = String(question?.id || '');
     if (id && isParticipantNameQuestion(question) && typeof metadata[id] === 'string') {
@@ -675,7 +697,6 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
   // like no session was chosen at insert time.
   const sessionSelections: Record<string, string | string[]> = {};
   const resolvedSessionIds: string[] = [];
-  const optedOutDays = new Set<number>();
   const resolveChoiceIds = (question: any, raw: unknown) => {
     const values = Array.isArray(raw) ? raw : [raw];
     const resolved = values.map(value => {
@@ -697,11 +718,8 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
     const question = questions.find(item => String(item.id || '').toLowerCase() === key);
     if (!question || !questionIsVisible(question, metadata) || isEmpty(rawValue)) continue;
     if (day === 1 && isOpeningSessionsGroupChoice(rawValue)) continue;
-    if (day === 3 && isConfiguredOptOut(question, rawValue)) {
-      optedOutDays.add(day);
-      metadata.day_3_session_preference = questionOptions(question).find(item => normalizeSessionLabel(item.value) === normalizeSessionLabel(rawValue)
-        || normalizeSessionLabel(item.label) === normalizeSessionLabel(rawValue))?.label || String(rawValue);
-      delete metadata.day_3_session_id;
+    if (isConfiguredOptOut(question, rawValue)) {
+      delete metadata[key];
       continue;
     }
     const resolved = resolveChoiceIds(question, rawValue);
@@ -723,7 +741,6 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
     if (!resolved.valid) errors.day_1_opening_sessions = 'Choose one or more listed opening sessions.';
     metadata.day_1_opening_sessions = sessionIds;
     if (sessionIds.length) {
-      metadata.day_1_session_id = sessionIds[0];
       sessionSelections['1'] = sessionIds.length === 1 ? sessionIds[0] : sessionIds;
       resolvedSessionIds.push(...sessionIds);
       const labels = sessionIds.map(id => questionOptions(openingQuestion).find(option => option.value === id)?.label || id);
@@ -731,13 +748,16 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
     }
   }
   const uniqueSessionIds = [...new Set(resolvedSessionIds)];
+  if (isSummit && uniqueSessionIds.length === 0) {
+    errors.session_selection = 'Choose at least one session across Day 1 to Day 3.';
+  }
   if (uniqueSessionIds.length) metadata.session_ids = uniqueSessionIds;
   if (Object.keys(sessionSelections).length) metadata.session_selections = sessionSelections;
 
   for (const question of questions) {
-    if (question.id && question.required && String(question.type).toLowerCase() !== 'header' && questionIsVisible(question, metadata)
+    const isSummitSessionQuestion = isSummit && /^day_[123]_session_id$/i.test(String(question.id || ''));
+    if (question.id && question.required === true && !isSummitSessionQuestion && String(question.type).toLowerCase() !== 'header' && questionIsVisible(question, metadata)
       && !(String(question.id).toLowerCase() === 'day_1_session_id' && openingGroupSelected)
-      && !(String(question.id).toLowerCase() === 'day_3_session_id' && optedOutDays.has(3))
       && isEmpty(metadata[String(question.id)])) {
       errors[String(question.id)] = `${question.label || String(question.id)} is required.`;
     }
@@ -793,7 +813,7 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
         continue;
       }
       const entries = answer as Record<string, unknown>;
-      if (question.required && (!question.statements.length || question.statements.some((_: unknown, index: number) => isEmpty(entries[String(index)])))) {
+      if (question.required === true && (!question.statements.length || question.statements.some((_: unknown, index: number) => isEmpty(entries[String(index)])))) {
         errors[id] = 'Answer each statement.';
       }
       const scaleOptions = questionOptions(question);
@@ -822,7 +842,7 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
         errors[id] = 'Select a valid option.';
         continue;
       }
-      if ((question.hasOther || id === 'referral_source') && isOtherAnswer(question, metadata[id])) {
+      if (question.required === true && (question.hasOther || id === 'referral_source') && isOtherAnswer(question, metadata[id])) {
         const otherKey = `${id}_other`;
         if (isEmpty(metadata[otherKey])) errors[otherKey] = 'Please provide the other option.';
       }
@@ -832,7 +852,7 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
   const privacy = normalized(metadata.privacy_acknowledgment);
   if (privacy && !['agree', 'i agree', 'decline', 'i do not agree'].includes(privacy)) {
     errors.privacy_acknowledgment = 'Choose agree or decline for the privacy notice.';
-  } else if (privacyQuestion?.required && (privacy === 'decline' || privacy === 'i do not agree')) {
+  } else if (privacyQuestion?.required === true && (privacy === 'decline' || privacy === 'i do not agree')) {
     errors.privacy_acknowledgment = 'You must agree to the privacy notice to complete registration.';
   }
 
@@ -840,6 +860,18 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
     if (/^(student_number|.*(?:contact|phone|mobile|telephone).*)$/i.test(key) && value !== undefined && value !== null) {
       metadata[key] = String(value);
     }
+  }
+
+  for (const question of questions) {
+    const id = String(question?.id || '');
+    const optional = question.required !== true || (isSummit && /^day_[123]_session_id$/i.test(id));
+    if (optional && isEmpty(metadata[id])) delete metadata[id];
+    if (question.hasOther && isEmpty(metadata[`${id}_other`])) delete metadata[`${id}_other`];
+  }
+  if (openingGroupSelected) {
+    const openingIds = sessionSelections['1'];
+    const firstOpeningId = Array.isArray(openingIds) ? openingIds[0] : openingIds;
+    if (firstOpeningId) metadata.day_1_session_id = firstOpeningId;
   }
 
   return { metadata, errors };
@@ -1001,7 +1033,10 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
     }
     failureStage = 'validate registration answers';
     const { metadata, errors } = validateMetadata(template, submittedMetadata, selectedCategory || { value: submittedMetadata.participant_category });
-    if (Object.keys(errors).length) return res.status(400).json({ message: 'Review the highlighted answers.', fields: errors });
+    if (Object.keys(errors).length) return res.status(400).json({
+      message: errors.session_selection || 'Review the highlighted answers.',
+      fields: errors,
+    });
     if (privacyNoticeVersion) metadata.privacy_notice_version = privacyNoticeVersion;
 
     failureStage = 'save event participant';
@@ -1085,8 +1120,6 @@ function validateFeedbackAnswers(form: any, source: unknown) {
     : {};
   const questions = collectQuestions(form?.data?.pages || []);
   const allowed = new Set(questions.filter(question => question?.id).map(question => String(question.id)));
-  const requiredFields = requiredFieldIds(form?.data?.requiredFields);
-  requiredFields.forEach(id => allowed.add(id));
   for (const question of questions) {
     if (question?.hasOther && question.id) allowed.add(`${question.id}_other`);
   }
@@ -1098,7 +1131,6 @@ function validateFeedbackAnswers(form: any, source: unknown) {
     delete answers[id];
     delete answers[`${id}_other`];
   }
-  for (const id of requiredFields) if (!hiddenQuestionIds.has(id) && isEmpty(answers[id])) errors[id] = `${id.replace(/_/g, ' ')} is required.`;
   for (const question of visibleQuestions) {
     const id = String(question?.id || '');
     if (!id || ['header', 'display', 'privacy_notice', 'notice'].includes(normalized(question.type))) continue;
@@ -1107,7 +1139,7 @@ function validateFeedbackAnswers(form: any, source: unknown) {
       const choices = choicesForLikert(question);
       for (let index = 0; index < question.statements.length; index++) {
         const answer = response[String(index)];
-        if (question.required && isEmpty(answer)) errors[`${id}.${index}`] = 'Answer this statement.';
+        if (question.required === true && isEmpty(answer)) errors[`${id}.${index}`] = 'Answer this statement.';
         else if (!isEmpty(answer) && choices.length
           ? !choices.some(option => option.value === String(answer) || option.label === String(answer))
           : !isEmpty(answer) && (!Number.isFinite(Number(answer)) || Number(answer) < 1 || Number(answer) > 5)) {
@@ -1118,7 +1150,7 @@ function validateFeedbackAnswers(form: any, source: unknown) {
     }
     const value = answers[id];
     const privacyAccepted = value === true || ['agree', 'i agree'].includes(String(value ?? '').trim().toLowerCase());
-    if (question.required && (isEmpty(value) || (normalized(question.type) === 'privacy' && !privacyAccepted))) {
+    if (question.required === true && (isEmpty(value) || (normalized(question.type) === 'privacy' && !privacyAccepted))) {
       errors[id] = `${question.label || id} is required.`;
       continue;
     }
@@ -1130,7 +1162,7 @@ function validateFeedbackAnswers(form: any, source: unknown) {
         errors[id] = 'Select a valid option.';
         continue;
       }
-      if (question.hasOther && isOtherAnswer(question, value) && isEmpty(answers[`${id}_other`])) errors[`${id}_other`] = 'Please provide the other option.';
+      if (question.required === true && question.hasOther && isOtherAnswer(question, value) && isEmpty(answers[`${id}_other`])) errors[`${id}_other`] = 'Please provide the other option.';
     }
     if (normalized(question.type) === 'linear_scale') {
       const min = Number(question.config?.scale_start ?? question.min ?? 1);
@@ -1151,7 +1183,7 @@ function validateFeedbackAnswers(form: any, source: unknown) {
       for (const [index, row] of rows.entries()) {
         const rowId = String(row?.id ?? row?.value ?? row?.label ?? row ?? `row_${index + 1}`);
         const answer = rowAnswers[rowId];
-        if (question.required && isEmpty(answer)) { errors[`${id}.${rowId}`] = 'Answer this row.'; continue; }
+        if (question.required === true && isEmpty(answer)) { errors[`${id}.${rowId}`] = 'Answer this row.'; continue; }
         const selected = Array.isArray(answer) ? answer.map(String) : isEmpty(answer) ? [] : [String(answer)];
         const allowedColumns = columns.map((column: any, columnIndex: number) => String(column?.session_id ?? column?.sessionId ?? column?.value ?? column?.id ?? column?.label ?? column?.name ?? column ?? columnIndex));
         if (selected.some(item => !allowedColumns.includes(item))) errors[`${id}.${rowId}`] = 'Select a valid grid option.';
@@ -1161,12 +1193,22 @@ function validateFeedbackAnswers(form: any, source: unknown) {
       errors[id] = 'Enter a valid email address.';
     }
   }
+  for (const question of visibleQuestions) {
+    const id = String(question?.id || '');
+    if (!id || question.required === true) continue;
+    if (isEmpty(answers[id])) delete answers[id];
+    if (question.hasOther && isEmpty(answers[`${id}_other`])) delete answers[`${id}_other`];
+  }
   return { answers, errors };
 }
 
 function feedbackQuestionVisible(question: any, answers: Record<string, unknown>) {
   const showIf = question?.showIf ?? question?.show_if;
-  if (showIf && answers[String(showIf.questionId ?? showIf.question_id ?? '')] !== (showIf.equals ?? showIf.value)) return false;
+  const showValue = showIf ? answers[String(showIf.questionId ?? showIf.question_id ?? '')] : undefined;
+  const expectedShowValue = showIf?.equals ?? showIf?.value;
+  if (showIf && (Array.isArray(showValue)
+    ? !showValue.some(value => String(value) === String(expectedShowValue))
+    : String(showValue ?? '') !== String(expectedShowValue ?? ''))) return false;
   return (Array.isArray(question?.visibility) ? question.visibility : []).every((condition: any) => {
     const actual = answers[String(condition.fieldId || '')];
     const expected = String(condition.value ?? '');
@@ -1298,8 +1340,6 @@ function validateAttendanceAnswers(template: any, source: unknown) {
     : {};
   const questions = attendanceQuestions(template);
   const allowed = new Set(questions.map(question => String(question?.id || '')).filter(Boolean));
-  const requiredFields = Array.isArray(template?.data?.requiredFields) ? template.data.requiredFields.map(String) : [];
-  for (const id of requiredFields) allowed.add(id);
   for (const question of questions) {
     if (question?.hasOther && question.id) allowed.add(`${question.id}_other`);
   }
@@ -1308,14 +1348,18 @@ function validateAttendanceAnswers(template: any, source: unknown) {
   for (const question of questions) {
     const id = String(question?.id || '');
     const condition = question?.showIf ?? question?.show_if;
-    if (condition && answers[String(condition.questionId ?? condition.question_id ?? '')] !== (condition.equals ?? condition.value)) {
+    const conditionValue = condition ? answers[String(condition.questionId ?? condition.question_id ?? '')] : undefined;
+    const conditionExpected = condition?.equals ?? condition?.value;
+    if (condition && (Array.isArray(conditionValue)
+      ? !conditionValue.some(value => String(value) === String(conditionExpected))
+      : String(conditionValue ?? '') !== String(conditionExpected ?? ''))) {
       delete answers[id];
       delete answers[`${id}_other`];
       continue;
     }
     if (!id || normalized(question.type) === 'header') continue;
     const value = answers[id];
-    const required = Boolean(question.required);
+    const required = question.required === true;
     if (required && isEmpty(value)) {
       errors[id] = `${question.label || id} is required.`;
       continue;
@@ -1327,7 +1371,7 @@ function validateAttendanceAnswers(template: any, source: unknown) {
         continue;
       }
       const likert = value as Record<string, unknown>;
-      if (question.required && question.statements.some((_: unknown, index: number) => isEmpty(likert[String(index)]))) {
+      if (question.required === true && question.statements.some((_: unknown, index: number) => isEmpty(likert[String(index)]))) {
         errors[id] = 'Answer each statement.';
         continue;
       }
@@ -1350,16 +1394,23 @@ function validateAttendanceAnswers(template: any, source: unknown) {
         errors[id] = 'Select a valid option.';
         continue;
       }
-      if (question.hasOther && isOtherAnswer(question, value) && isEmpty(answers[`${id}_other`])) {
+      if (question.required === true && question.hasOther && isOtherAnswer(question, value) && isEmpty(answers[`${id}_other`])) {
         errors[`${id}_other`] = 'Please provide the other option.';
       }
     }
   }
-  for (const id of requiredFields) {
-    const configuredQuestion = questions.find(question => String(question?.id || '') === id);
-    const condition = configuredQuestion?.showIf ?? configuredQuestion?.show_if;
-    if (condition && answers[String(condition.questionId ?? condition.question_id ?? '')] !== (condition.equals ?? condition.value)) continue;
-    if (isEmpty(answers[id])) errors[id] = `${id.replace(/_/g, ' ')} is required.`;
+  for (const question of questions) {
+    const id = String(question?.id || '');
+    const condition = question?.showIf ?? question?.show_if;
+    const conditionValue = condition ? answers[String(condition.questionId ?? condition.question_id ?? '')] : undefined;
+    const conditionExpected = condition?.equals ?? condition?.value;
+    if (condition && (Array.isArray(conditionValue)
+      ? !conditionValue.some(value => String(value) === String(conditionExpected))
+      : String(conditionValue ?? '') !== String(conditionExpected ?? ''))) continue;
+    if (question.required !== true) {
+      if (isEmpty(answers[id])) delete answers[id];
+      if (question.hasOther && isEmpty(answers[`${id}_other`])) delete answers[`${id}_other`];
+    }
   }
   return { answers, errors };
 }
@@ -1414,6 +1465,8 @@ export const submitAttendanceCheckIn = async (req: Request, res: Response) => {
         .select('attendance_template').eq('id', sessionId).eq('event_id', eventId).maybeSingle();
       if (templateError) throw Object.assign(new Error('Unable to load the session form configuration.'), { status: 503, operation: 'walk-in session template lookup', code: templateError.code });
       const answers = normalizeNamedAnswers(req.body?.answers, scheduleTemplate?.attendance_template);
+      const answerErrors = validateTemplateRequiredAnswers(answers, scheduleTemplate?.attendance_template);
+      if (Object.keys(answerErrors).length) return res.status(400).json({ message: 'Review the highlighted answers.', fields: answerErrors });
       if (!EMAIL_PATTERN.test(email)) return res.status(400).json({ message: 'Enter a valid email address.', fields: { email: 'Enter a valid email address.' } });
       if (!fullName) return res.status(400).json({ message: 'Full name is required.', fields: { full_name: 'Full name is required.' } });
       if (!UUID_PATTERN.test(roleId)) return res.status(400).json({ message: 'Choose a valid participant category.', fields: { role_id: 'Participant category is required.' } });

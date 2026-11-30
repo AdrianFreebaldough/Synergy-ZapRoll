@@ -120,7 +120,13 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
   const priorMetadata = existing?.metadata && typeof existing.metadata === 'object' && !Array.isArray(existing.metadata)
     ? existing.metadata as Record<string, unknown>
     : {};
-  const participantMetadata = normalizeParticipantNameFields({ ...priorMetadata, ...metadata, full_name: fullName });
+  const nextMetadataBase = { ...priorMetadata };
+  for (const key of Object.keys(nextMetadataBase)) {
+    if (/^day_[123]_session_(?:id|preference)$/i.test(key) || ['day_1_opening_sessions', 'session_ids', 'session_selections'].includes(key)) {
+      delete nextMetadataBase[key];
+    }
+  }
+  const participantMetadata = normalizeParticipantNameFields({ ...nextMetadataBase, ...metadata, full_name: fullName });
   const configuredSource = String(input.source || '').trim().toLowerCase();
   const row = {
     event_id: input.eventId,

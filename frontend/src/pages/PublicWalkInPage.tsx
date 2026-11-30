@@ -5,6 +5,7 @@ import LoadingButton from '../components/ui/LoadingButton';
 import { fetchAttendanceForm, fetchWalkInEventForm, submitAttendanceCheckIn } from '../services/eventWorkspaceService';
 import DynamicQuestionRenderer from '../components/forms/DynamicQuestionRenderer';
 import { isParticipantNameField, normalizeParticipantName, normalizeParticipantNameAnswers } from '../utils/participantNames';
+import { isEmptyFormAnswer } from '../utils/dynamicForm';
 
 type AnyRecord = Record<string, any>;
 type WalkInValues = { session_id: string; full_name: string; email: string; role_id: string; category: string; metadata: Record<string, unknown>; [key: string]: any };
@@ -146,6 +147,7 @@ const PublicWalkInPage: React.FC = () => {
       : selectedRole;
     if (!session || !resolvedRole) { setPageError('Choose an available session and participant category.'); return; }
     const metadata: Record<string, unknown> = normalizeParticipantNameAnswers({ ...(values.metadata || {}) });
+    for (const [key, value] of Object.entries(metadata)) if (isEmptyFormAnswer(value)) delete metadata[key];
     if (summit) {
       metadata.participant_category = category?.label;
       if (category?.student) metadata.student_program = category.program;
@@ -156,10 +158,14 @@ const PublicWalkInPage: React.FC = () => {
       const questions = (sessionForm?.pages || []).flatMap((page: AnyRecord) => page.questions || []);
       const visibleQuestions = questions.filter((question: AnyRecord) => {
         const condition = question.showIf ?? question.show_if;
-        return !condition || allValues[String(condition.questionId ?? condition.question_id ?? '')] === (condition.equals ?? condition.value);
+        const actual = condition ? allValues[String(condition.questionId ?? condition.question_id ?? '')] : undefined;
+        const expected = condition?.equals ?? condition?.value;
+        return !condition || (Array.isArray(actual)
+          ? actual.some(value => String(value) === String(expected))
+          : String(actual ?? '') === String(expected ?? ''));
       });
       const visibleIds = new Set(visibleQuestions.flatMap((question: AnyRecord) => question.hasOther ? [String(question.id), `${question.id}_other`] : [String(question.id)]));
-      const answers = normalizeParticipantNameAnswers(Object.fromEntries(Object.entries(allValues).filter(([key]) => visibleIds.has(key))), visibleQuestions);
+      const answers = normalizeParticipantNameAnswers(Object.fromEntries(Object.entries(allValues).filter(([key, value]) => visibleIds.has(key) && !isEmptyFormAnswer(value))), visibleQuestions);
       const result = await submitAttendanceCheckIn(eventId, {
         session_id: values.session_id,
         checkin_mode: 'walk-in',

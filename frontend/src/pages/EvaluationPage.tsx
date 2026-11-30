@@ -5,12 +5,17 @@ import { EvaluationTemplate, EvalQuestion } from '../types/survey';
 import { fetchEvaluationWorkspaceForm, submitEvaluationFeedback } from '../services/eventWorkspaceService';
 import DynamicQuestionRenderer from '../components/forms/DynamicQuestionRenderer';
 import LoadingButton from '../components/ui/LoadingButton';
+import { isEmptyFormAnswer } from '../utils/dynamicForm';
 
 type Answers = Record<string, any>;
 type PageState = 'loading' | 'ready' | 'closed' | 'unavailable';
 const isVisible = (question: EvalQuestion, values: Answers) => {
   const showIf = (question as any).showIf ?? (question as any).show_if;
-  if (showIf && values[String(showIf.questionId ?? showIf.question_id ?? '')] !== (showIf.equals ?? showIf.value)) return false;
+  const showValue = showIf ? values[String(showIf.questionId ?? showIf.question_id ?? '')] : undefined;
+  const expected = showIf?.equals ?? showIf?.value;
+  if (showIf && (Array.isArray(showValue)
+    ? !showValue.some(value => String(value) === String(expected))
+    : String(showValue ?? '') !== String(expected ?? ''))) return false;
   return (question.visibility || []).every(condition => {
   const actual = values[condition.fieldId];
   if (condition.operator === 'equals') return String(actual ?? '') === condition.value;
@@ -64,7 +69,7 @@ const EvaluationPage: React.FC = () => {
     try {
       const currentValues = methods.getValues();
       const visibleIds = new Set(pages.flatMap(page => (page.questions || []).filter(question => isVisible(question, currentValues)).flatMap(question => question.hasOther ? [question.id, `${question.id}_other`] : [question.id])));
-      const answers = Object.fromEntries(Object.entries(currentValues).filter(([key]) => visibleIds.has(key)));
+      const answers = Object.fromEntries(Object.entries(currentValues).filter(([key, value]) => visibleIds.has(key) && !isEmptyFormAnswer(value)));
       let checkinId: string | undefined;
       try {
         const receipt = JSON.parse(window.localStorage.getItem(`zaproll_checkin_${template.sessionId}`) || 'null');
