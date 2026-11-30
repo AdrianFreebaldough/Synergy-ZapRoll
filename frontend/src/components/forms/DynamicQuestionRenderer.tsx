@@ -38,6 +38,9 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
   const type = typeAliases[rawType] || rawType || 'text';
   const allowMultiple = type === 'checkbox' || Boolean((question as any).allowMultiple ?? (question as any).allow_multiple);
   const options = optionsFor(question.options as unknown[] | undefined);
+  const matrixRows = (question as any).statements ?? (question as any).rows ?? (question as any).items ?? (question as any).subQuestions ?? (question as any).sub_questions;
+  const isTemplateMatrix = Array.isArray(matrixRows) && matrixRows.length > 0 && options.length > 1
+    && ['likert', 'choice', 'radio', 'scale', 'matrix', 'rating_grid', 'likert_grid'].includes(type);
   if (question.hasOther && !options.some(option => ['other', 'others'].includes(option.label.toLowerCase()) || ['other', 'others'].includes(option.value.toLowerCase()))) options.push({ value: 'other', label: 'Other' });
   const identity = questionIdentity(question);
   const isPhone = /(?:^|_)(?:contact_number|mobile(?:_number)?|phone(?:_number)?|telephone|tel)(?:$|_)/.test(identity)
@@ -155,8 +158,8 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
     return <fieldset className="space-y-2"><legend className="text-sm font-semibold text-white">{label}{isRequired && ' *'}</legend>{question.description && <p className="text-sm text-app-text-secondary">{question.description}</p>}<div className="flex flex-wrap gap-x-4 gap-y-2">{choices.map(option => <label key={option.value} className="inline-flex items-center gap-2 text-sm text-app-text-secondary"><input type="radio" value={option.value} {...register(question.id, rules)} />{option.label}</label>)}</div>{fieldError && <p role="alert" className="text-xs text-app-danger">{fieldError}</p>}</fieldset>;
   }
 
-  if (type === 'likert') {
-    const statements = Array.isArray(question.statements) ? question.statements : [];
+  if (type === 'likert' || isTemplateMatrix) {
+    const statements = Array.isArray(matrixRows) ? matrixRows : [];
     const selected = value && typeof value === 'object' ? value as Record<string, unknown> : {};
     const scale = (question as any).likertScaleType ?? (question as any).likert_scale_type ?? (question as any).config?.likertScaleType;
     const likertOptions = options.length ? options : Array.isArray(scale)
@@ -169,7 +172,7 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
       if (!answer || typeof answer !== 'object' || Array.isArray(answer)) return 'Answer each statement.';
       return statements.every((_, index) => String((answer as Record<string, unknown>)[String(index)] ?? '').trim() !== '') || 'Answer each statement.';
     } });
-    return <fieldset className="space-y-4"><legend className="text-sm font-semibold text-white">{label}{isRequired && ' *'}</legend>{question.description && <p className="text-sm text-app-text-secondary">{question.description}</p>}{statements.map((statement, index) => <fieldset key={`${question.id}-${index}`} className="space-y-2"><legend className="text-sm text-app-text-secondary">{typeof statement === 'object' ? String((statement as any)?.label ?? (statement as any)?.title ?? '') : statement}</legend><div className="flex flex-wrap gap-x-4 gap-y-2">{likertOptions.map(option => <label key={option.value} className="inline-flex items-center gap-2 text-sm text-app-text-secondary"><input type="radio" name={`${question.id}.${index}`} value={option.value} checked={String(selected[String(index)] ?? '') === option.value} onChange={() => setValue(question.id, { ...selected, [String(index)]: option.value }, { shouldValidate: true, shouldDirty: true, shouldTouch: true })} />{option.label}</label>)}</div></fieldset>)}{fieldError && <p role="alert" className="text-xs text-app-danger">{fieldError}</p>}</fieldset>;
+    return <fieldset className="min-w-0 space-y-4"><legend className="text-sm font-semibold text-white">{label}{isRequired && ' *'}</legend>{question.description && <p className="text-sm text-app-text-secondary">{question.description}</p>}<div className="max-w-full overflow-x-auto rounded-xl border border-slate-800 pr-1"><table className="w-full min-w-[560px] table-fixed border-collapse text-sm"><colgroup><col className="w-[32%]" />{likertOptions.map(option => <col key={option.value} className="w-[13.6%]" />)}</colgroup><thead><tr className="border-b border-slate-800 bg-white/[0.03]"><th scope="col" className="sticky left-0 z-10 bg-app-surface px-3 py-3 text-left text-app-text-secondary">Statement</th>{likertOptions.map(option => <th key={option.value} scope="col" className="break-words px-2 py-3 text-center text-xs font-medium leading-tight text-app-text-secondary">{option.label}</th>)}</tr></thead><tbody>{statements.map((statement, index) => { const statementLabel = typeof statement === 'object' ? String((statement as any)?.label ?? (statement as any)?.title ?? '') : String(statement); return <tr key={`${question.id}-${index}`} className="border-b border-slate-800 last:border-0 hover:bg-slate-800/40"><th scope="row" className="sticky left-0 bg-app-surface px-3 py-3 text-left font-normal text-white">{statementLabel}</th>{likertOptions.map(option => <td key={option.value} className="px-1 py-2 text-center"><label className="flex min-h-10 cursor-pointer items-center justify-center rounded hover:bg-white/10" aria-label={`${statementLabel}: ${option.label}`}><input type="radio" name={`${question.id}.${index}`} value={option.value} checked={String(selected[String(index)] ?? '') === option.value} onChange={() => setValue(question.id, { ...selected, [String(index)]: option.value }, { shouldValidate: true, shouldDirty: true, shouldTouch: true })} /></label></td>)}</tr>; })}</tbody></table></div>{fieldError && <p role="alert" className="text-xs text-app-danger">{fieldError}</p>}</fieldset>;
   }
 
   if (type === 'grid_multiple_choice' || type === 'grid_checkbox') {

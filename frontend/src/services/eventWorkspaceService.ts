@@ -157,7 +157,7 @@ export const fetchEvaluationWorkspaceForm = async (sessionId: string) => {
   return { ...envelope, data };
 };
 
-export const submitEvaluationFeedback = async (eventId: string, payload: { session_id: string; checkin_id?: string; answers: Record<string, unknown> }) => {
+export const submitEvaluationFeedback = async (eventId: string, payload: { session_id: string; checkin_id?: string; email?: string; student_number?: string; answers: Record<string, unknown> }) => {
   const response = await axios.post(`${API_URL}/event-workspace/${encodeURIComponent(eventId)}/submissions/feedback`, payload, { withCredentials: true });
   return { status: response.status, body: response.data };
 };
