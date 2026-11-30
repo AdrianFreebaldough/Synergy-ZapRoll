@@ -1254,12 +1254,10 @@ export const submitEvaluationFeedback = async (req: Request, res: Response) => {
       email: identityQuestions.find(question => identityFor(question) === 'email'),
       student_number: identityQuestions.find(question => identityFor(question) === 'student_number'),
     };
-    const email = identityQuestionsByKind.email
-      ? String(validation.answers[String(identityQuestionsByKind.email.id)] ?? '').trim().toLowerCase()
-      : '';
-    const studentNumber = identityQuestionsByKind.student_number
-      ? String(validation.answers[String(identityQuestionsByKind.student_number.id)] ?? '').trim()
-      : '';
+    const email = String(req.body?.email ?? (identityQuestionsByKind.email
+      ? validation.answers[String(identityQuestionsByKind.email.id)] : '') ?? '').trim().toLowerCase();
+    const studentNumber = String(req.body?.student_number ?? (identityQuestionsByKind.student_number
+      ? validation.answers[String(identityQuestionsByKind.student_number.id)] : '') ?? '').trim();
     if (email && !EMAIL_PATTERN.test(email)) {
       return res.status(400).json({ message: 'Enter a valid email address.', fields: { [String(identityQuestionsByKind.email?.id || 'email')]: 'Enter a valid email address.' } });
     }
@@ -1297,16 +1295,18 @@ export const submitEvaluationFeedback = async (req: Request, res: Response) => {
       const { data: receipt, error: receiptError } = await attendanceSupabase.from('event_checkins')
         .select('participant_id').eq('id', checkinId).eq('event_id', eventId).eq('session_id', sessionId).maybeSingle();
       if (receiptError) throw receiptError;
-      if (!receipt) return res.status(403).json({ message: 'The check-in receipt does not match this event session.' });
-      if (identityParticipant && String(identityParticipant.id) !== String(receipt.participant_id)) {
-        return res.status(403).json({ message: 'The template identity answer does not match this session check-in.' });
+      // A stale or cross-session browser receipt must not override a usable
+      // attendee identity. Resolve eligibility from the session's DB check-in below.
+      if (receipt && (!identityParticipant || String(identityParticipant.id) === String(receipt.participant_id))) {
+        const { data: receiptParticipant, error: receiptParticipantError } = await attendanceSupabase.from('event_participants')
+          .select('id,email,metadata').eq('id', receipt.participant_id).eq('event_id', eventId).maybeSingle();
+        if (receiptParticipantError) throw receiptParticipantError;
+        participant = receiptParticipant;
+      } else if (!identityParticipant) {
+        return res.status(403).json({ message: 'The check-in receipt does not match this event session. Enter the email or student number used for registration.' });
       }
-      const { data: receiptParticipant, error: receiptParticipantError } = await attendanceSupabase.from('event_participants')
-        .select('id,email,metadata').eq('id', receipt.participant_id).eq('event_id', eventId).maybeSingle();
-      if (receiptParticipantError) throw receiptParticipantError;
-      participant = receiptParticipant;
     }
-    if (!identityParticipant && !checkinId) {
+    if (!identityParticipant && !checkinId && !email && !studentNumber) {
       return res.status(400).json({ message: 'The feedback template must define a respondent identity question, or feedback must be opened on the device with the session check-in receipt.' });
     }
     if (!participant) return res.status(404).json({ message: 'No event participant matches this feedback submission.' });
@@ -1334,6 +1334,7 @@ export const submitEvaluationFeedback = async (req: Request, res: Response) => {
     console.error('Evaluation feedback database submission failed:', {
       operation: (error as any)?.operation || 'event session feedback insert',
       code: (error as any)?.code || 'unknown',
+      message: safeAttendanceErrorMessage((error as any)?.message),
     });
     return res.status(503).json({ message: 'Feedback service is temporarily unavailable.' });
   }

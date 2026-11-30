@@ -10,7 +10,7 @@ import { isEmptyFormAnswer } from '../utils/dynamicForm';
 import { clearCheckInReceipt, readCheckInReceipt } from '../utils/checkInReceiptStorage';
 
 type Answers = Record<string, any>;
-type PageState = 'loading' | 'ready' | 'closed' | 'unavailable';
+type PageState = 'loading' | 'ready' | 'not-yet-open' | 'closed' | 'unavailable';
 const isVisible = (question: EvalQuestion, values: Answers) => {
   const showIf = (question as any).showIf ?? (question as any).show_if;
   const showValue = showIf ? values[String(showIf.questionId ?? showIf.question_id ?? '')] : undefined;
@@ -54,7 +54,8 @@ const EvaluationPage: React.FC = () => {
         setTemplate(data); setState('ready');
       } catch (error: any) {
         if (!active) return;
-        if (error.response?.status === 410) setState('closed');
+        if (error.response?.status === 425) setState('not-yet-open');
+        else if (error.response?.status === 410) setState('closed');
         else { setLoadError(error.response?.status === 404 || error.status === 404
           ? 'This feedback link is invalid or the form is no longer available. Please verify the link or contact the event organizers.'
           : 'We could not load the feedback form right now. Please try again or contact the event organizers.'); setState('unavailable'); }
@@ -75,20 +76,43 @@ const EvaluationPage: React.FC = () => {
       const visibleIds = new Set(pages.flatMap(page => (page.questions || []).filter(question => isVisible(question, currentValues)).flatMap(question => question.hasOther ? [question.id, `${question.id}_other`] : [question.id])));
       const answers = Object.fromEntries(Object.entries(currentValues).filter(([key, value]) => visibleIds.has(key) && !isEmptyFormAnswer(value)));
       let checkinId: string | undefined;
+      let receiptStudentNumber: string | undefined;
       try {
         const receipt = readCheckInReceipt(template.sessionId!);
-        if (typeof receipt?.checkin_id === 'string') checkinId = receipt.checkin_id;
+        const receiptSessionId = String(receipt?.session_id ?? receipt?.schedule_id ?? template.sessionId);
+        if (receiptSessionId === template.sessionId && typeof receipt?.checkin_id === 'string'
+          && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(receipt.checkin_id)) {
+          checkinId = receipt.checkin_id;
+          receiptStudentNumber = String(receipt.student_number || '').trim() || undefined;
+        }
       } catch { /* Dynamic identity questions can still identify the respondent. */ }
-      await submitEvaluationFeedback(template.eventId!, { session_id: template.sessionId!, ...(checkinId ? { checkin_id: checkinId } : {}), answers });
+      const identityQuestionValue = (kind: 'email' | 'student_number') => {
+        const question = pages.flatMap(page => page.questions || []).find(item => {
+          const identity = String((item as any).respondent_identity ?? (item as any).respondentIdentity ?? (item as any).identity ?? '').toLowerCase();
+          const key = `${item.id} ${item.label || ''}`.toLowerCase().replace(/[^a-z0-9]/g, '');
+          return identity.replace(/[^a-z0-9]/g, '') === kind.replace(/_/g, '') || key.includes(kind.replace(/_/g, ''));
+        });
+        return question ? String(currentValues[question.id] || '').trim() : '';
+      };
+      const email = identityQuestionValue('email').toLowerCase();
+      const studentNumber = identityQuestionValue('student_number') || receiptStudentNumber || '';
+      await submitEvaluationFeedback(template.eventId!, { session_id: template.sessionId!, ...(checkinId ? { checkin_id: checkinId } : {}), ...(email ? { email } : {}), ...(studentNumber ? { student_number: studentNumber } : {}), answers });
       clearCheckInReceipt(template.sessionId!);
       setResult('success');
     } catch (error: any) {
       const status = error.response?.status; const body = error.response?.data || {};
-      if (status === 410) setState('closed');
+      if (status === 425) setState('not-yet-open');
+      else if (status === 410) setState('closed');
       else if (status === 409) setResult('duplicate');
       else if (status === 400) { setSubmitError('Review the highlighted answers and try again.'); Object.entries(body.fields || {}).forEach(([key, message]) => methods.setError(key, { type: 'server', message: String(message) })); }
+      else if (status === 403) setSubmitError(String(body.message || 'Feedback is available only to participants who checked in to this session. Open the evaluation link on your check-in device or contact the event organizers.'));
       else if (status === 503) setSubmitError('The feedback service is temporarily unavailable. Please try again shortly.');
-      else if (status === 404) setSubmitError('This feedback form or session is no longer available. Please confirm the link with the event organizers.');
+      else if (status === 404) {
+        const message = String(body.message || '');
+        setSubmitError(/participant|registration|respondent/i.test(message)
+          ? message
+          : 'This feedback form or session is no longer available. Please confirm the link with the event organizers.');
+      }
       else setSubmitError('We could not submit your feedback. Please try again or contact the event organizers.');
     } finally { setSubmitBusy(false); }
   };
@@ -104,6 +128,7 @@ const EvaluationPage: React.FC = () => {
   };
 
   if (state === 'loading') return <PublicStatusCard title="Loading Feedback Form" description="Please wait while we load the current session evaluation." tone="neutral" statusLabel="Loading" />;
+  if (state === 'not-yet-open') return <PublicStatusCard title="Evaluation Has Not Opened Yet" description="This evaluation is not accepting responses yet. Please return when the evaluation window opens or contact the event organizers for the schedule." tone="warning" statusLabel="Not Yet Open" />;
   if (state === 'closed') return <PublicStatusCard title="Evaluation is Closed" description="This feedback form is no longer accepting responses. Please contact the event organizers if you need assistance." tone="warning" statusLabel="Closed" />;
   if (state === 'unavailable' || !template) return <PublicStatusCard title="Feedback Form Unavailable" description={loadError || 'This feedback form is unavailable. Please verify the link or contact the event organizers.'} tone="error" statusLabel="Unavailable" actionLabel="Try Again" onAction={() => window.location.reload()} />;
   if (result) return <PublicStatusCard title={result === 'duplicate' ? 'Feedback Already Submitted' : 'Feedback Submitted'} description={result === 'success' ? 'Thank you for sharing your feedback.' : 'A response has already been recorded for this session.'} tone={result === 'success' ? 'success' : 'info'} statusLabel={result === 'success' ? 'Complete' : 'Already Received'} />;

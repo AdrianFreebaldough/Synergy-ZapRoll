@@ -93,9 +93,29 @@ function feedbackUrlPathId(value: unknown) {
   }
 }
 
+function evaluationAvailability(session: JsonRecord, template: JsonRecord, now = Date.now()) {
+  const sources = [session, template, asRecord(template.availability), asRecord(template.config)].filter(Boolean) as JsonRecord[];
+  const first = (keys: string[]) => {
+    for (const source of sources) for (const key of keys) if (source[key] !== undefined && source[key] !== null && source[key] !== '') return source[key];
+    return undefined;
+  };
+  const enabled = first(['evaluation_enabled', 'feedback_enabled', 'evaluationEnabled', 'feedbackEnabled']);
+  const openFlag = first(['evaluation_open', 'feedback_open', 'evaluationOpen', 'feedbackOpen', 'evaluation_open_override', 'feedback_open_override']);
+  const status = String(first(['evaluation_status', 'feedback_status', 'evaluationStatus', 'feedbackStatus']) ?? '').trim().toLowerCase().replace(/[ -]/g, '_');
+  const opensAt = first(['evaluation_opens_at', 'feedback_opens_at', 'evaluation_starts_at', 'feedback_starts_at', 'evaluationOpensAt', 'feedbackOpensAt']);
+  const closesAt = first(['evaluation_closes_at', 'feedback_closes_at', 'evaluation_ends_at', 'feedback_ends_at', 'evaluationClosesAt', 'feedbackClosesAt']);
+  if (enabled === false || enabled === 'false' || openFlag === false || openFlag === 'false' || ['closed', 'disabled', 'archived'].includes(status)) return { state: 'closed' as const, opensAt: opensAt ?? null, closesAt: closesAt ?? null };
+  if (['not_yet_open', 'scheduled', 'upcoming'].includes(status)) return { state: 'not_yet_open' as const, opensAt: opensAt ?? null, closesAt: closesAt ?? null };
+  const start = opensAt == null ? NaN : Date.parse(String(opensAt));
+  const end = closesAt == null ? NaN : Date.parse(String(closesAt));
+  if (Number.isFinite(start) && now < start) return { state: 'not_yet_open' as const, opensAt, closesAt: closesAt ?? null };
+  if (Number.isFinite(end) && now >= end) return { state: 'closed' as const, opensAt: opensAt ?? null, closesAt };
+  return { state: 'open' as const, opensAt: opensAt ?? null, closesAt: closesAt ?? null };
+}
+
 export async function resolveEvaluationTemplate(eventId: string, options: { sessionId?: string; legacySession?: string } = {}): Promise<JsonRecord> {
   if (options.sessionId) {
-    const select = 'id,event_id,title,feedback_url,feedback_template,venue:event_venues(id,name),event:events(id,name,event_mode,lifecycle)';
+    const select = '*,venue:event_venues(id,name),event:events(id,name,event_mode,lifecycle)';
     const identifier = options.sessionId.trim();
     const looksLikeUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(identifier);
     let session: any = null;
@@ -124,6 +144,9 @@ export async function resolveEvaluationTemplate(eventId: string, options: { sess
     const row: JsonRecord = { ...asRecord(session.feedback_template), id: session.id, session_id: session.id };
     const { root, pages } = normalizePages(session.feedback_template, row);
     if (!pages.length) throw Object.assign(new Error('The evaluation template has no supported pages.'), { status: 404 });
+    const availability = evaluationAvailability(session, root);
+    if (availability.state === 'not_yet_open') throw Object.assign(new Error('Evaluation has not opened for this session yet.'), { status: 425, availability });
+    if (availability.state === 'closed') throw Object.assign(new Error('Evaluation is closed for this session.'), { status: 410, availability });
     const venue = asRecord(session.venue);
     return {
       ...root,
@@ -131,6 +154,7 @@ export async function resolveEvaluationTemplate(eventId: string, options: { sess
       eventName: event.name == null ? undefined : String(event.name), eventMode: event.event_mode == null ? undefined : String(event.event_mode), lifecycle: event.lifecycle == null ? undefined : String(event.lifecycle),
       sessionId: String(session.id), sessionTitle: session.title == null ? undefined : String(session.title),
       feedback_url: session.feedback_url, venueName: venue?.name == null ? undefined : String(venue.name),
+      availability,
       title: root.title == null ? undefined : String(root.title),
       description: root.description, pages,
     };
