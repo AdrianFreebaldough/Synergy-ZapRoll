@@ -20,6 +20,8 @@ import {
 
 type AnswerValues = Record<string, unknown>;
 type PageStatus = 'loading' | 'ready' | 'closed' | 'unavailable';
+const CCS_SUMMIT_EVENT_ID = 'dd191aad-6220-4683-96e0-c82e051acb9c';
+const SESSION_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const isEmpty = (value: unknown) => value === undefined || value === null || (typeof value === 'string' && value.trim() === '') || (Array.isArray(value) && value.length === 0);
 
@@ -269,7 +271,8 @@ const PublicPreRegistrationPage: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [watchedDuplicateValue, duplicateByStudentNumber, duplicateFieldId, selectedRoleId, roleForm, checkDuplicateNow]);
 
-  const questionRequired = (question: EventWorkspaceQuestion) => Boolean(question.required);
+  const questionRequired = (question: EventWorkspaceQuestion) => question.required === true
+    && !(eventId.toLowerCase() === CCS_SUMMIT_EVENT_ID && /^day_[123]_session_id$/i.test(question.id));
   const submit = async (answersData: AnswerValues) => {
     if (submissionLock.current) return;
     submissionLock.current = true;
@@ -296,7 +299,11 @@ const PublicPreRegistrationPage: React.FC = () => {
         if (!question && !otherParent) continue;
         const owningQuestion = question || otherParent;
         const condition = owningQuestion?.showIf ?? (owningQuestion as any)?.show_if;
-        if (condition && submittedAnswers[String(condition.questionId ?? condition.question_id ?? '')] !== (condition.equals ?? condition.value)) continue;
+        const conditionValue = condition ? submittedAnswers[String(condition.questionId ?? condition.question_id ?? '')] : undefined;
+        const expectedValue = condition?.equals ?? condition?.value;
+        if (condition && (Array.isArray(conditionValue)
+          ? !conditionValue.some(item => String(item) === String(expectedValue))
+          : String(conditionValue ?? '') !== String(expectedValue ?? ''))) continue;
         if (otherParent) {
           const choice = submittedAnswers[otherParent.id];
           const selectedOther = Array.isArray(choice)
@@ -309,6 +316,24 @@ const PublicPreRegistrationPage: React.FC = () => {
       metadata.participant_category = selectedCategory?.value || categoryAnswer || selectedRole.name;
       if (studentNumberQuestion?.id && !isEmpty(submittedAnswers[studentNumberQuestion.id])) {
         metadata.student_number = String(submittedAnswers[studentNumberQuestion.id]).trim();
+      }
+      if (eventId.toLowerCase() === CCS_SUMMIT_EVENT_ID) {
+        const selectedSessionIds: string[] = [];
+        const dayOneValue = String(metadata.day_1_session_id ?? '');
+        const openingGroup = /opening sessions/i.test(dayOneValue) && /morning/i.test(dayOneValue) && /afternoon/i.test(dayOneValue);
+        if (openingGroup) {
+          const openingValues = Array.isArray(metadata.day_1_opening_sessions) ? metadata.day_1_opening_sessions : [metadata.day_1_opening_sessions];
+          selectedSessionIds.push(...openingValues.map(String).filter(value => SESSION_UUID_PATTERN.test(value)));
+        } else if (SESSION_UUID_PATTERN.test(dayOneValue)) selectedSessionIds.push(dayOneValue);
+        for (const key of ['day_2_session_id', 'day_3_session_id']) {
+          const value = String(metadata[key] ?? '');
+          if (SESSION_UUID_PATTERN.test(value)) selectedSessionIds.push(value);
+        }
+        if (selectedSessionIds.length === 0) {
+          setSubmissionError('Choose at least one session across Day 1 to Day 3.');
+          submissionLock.current = false;
+          return;
+        }
       }
       const privacyQuestion = questions.find(question => question.id === 'privacy_acknowledgment');
       const consent = canonicalConsent(privacyQuestion, metadata.privacy_acknowledgment);
@@ -353,6 +378,7 @@ const PublicPreRegistrationPage: React.FC = () => {
         {roleFormLoading && <p role="status" className="text-sm text-app-text-secondary">Loading category questions…</p>}
         {roleError && <p role="alert" className="text-sm text-app-danger">{roleError}</p>}
         {roleForm && <div className="space-y-6">
+          {eventId.toLowerCase() === CCS_SUMMIT_EVENT_ID && <p className="text-sm text-app-text-secondary">Choose at least one session across Day 1 to Day 3.</p>}
           {roleForm.description && roleForm.description !== roleForm.pages[0]?.description && <p className="text-sm text-app-text-secondary">{roleForm.description}</p>}
           {roleForm.pages.map((page, index) => <section key={page.id || `${page.title}-${index}`} className="space-y-5">
             {page.title && <h2 className="text-xl font-semibold text-white">{page.title}</h2>}
