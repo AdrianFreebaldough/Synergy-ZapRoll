@@ -5,7 +5,9 @@ import { EvaluationTemplate, EvalQuestion } from '../types/survey';
 import { fetchEvaluationWorkspaceForm, submitEvaluationFeedback } from '../services/eventWorkspaceService';
 import DynamicQuestionRenderer from '../components/forms/DynamicQuestionRenderer';
 import LoadingButton from '../components/ui/LoadingButton';
+import PublicStatusCard from '../components/ui/PublicStatusCard';
 import { isEmptyFormAnswer } from '../utils/dynamicForm';
+import { clearCheckInReceipt, readCheckInReceipt } from '../utils/checkInReceiptStorage';
 
 type Answers = Record<string, any>;
 type PageState = 'loading' | 'ready' | 'closed' | 'unavailable';
@@ -44,16 +46,18 @@ const EvaluationPage: React.FC = () => {
     const load = async () => {
       setState('loading'); setLoadError('');
       try {
-        if (token) throw new Error('This legacy evaluation link is no longer supported. Open the session feedback link from ZapRoll.');
+        if (token) throw Object.assign(new Error('Invalid link'), { status: 404 });
         const response = await fetchEvaluationWorkspaceForm(sessionId);
         const data = response.data as EvaluationTemplate;
         if (!active) return;
-        if (!data.eventId || !data.sessionId || data.sessionId !== sessionId || (expectedEventId && data.eventId !== expectedEventId)) throw new Error('The evaluation form does not match this session URL.');
+        if (!data.eventId || !data.sessionId || data.sessionId !== sessionId || (expectedEventId && data.eventId !== expectedEventId)) throw Object.assign(new Error('Invalid link'), { status: 404 });
         setTemplate(data); setState('ready');
       } catch (error: any) {
         if (!active) return;
         if (error.response?.status === 410) setState('closed');
-        else { setLoadError(error.response?.data?.message || error.response?.data?.error || error.message || 'Unable to load the feedback form.'); setState('unavailable'); }
+        else { setLoadError(error.response?.status === 404 || error.status === 404
+          ? 'This feedback link is invalid or the form is no longer available. Please verify the link or contact the event organizers.'
+          : 'We could not load the feedback form right now. Please try again or contact the event organizers.'); setState('unavailable'); }
       }
     };
     void load();
@@ -72,19 +76,20 @@ const EvaluationPage: React.FC = () => {
       const answers = Object.fromEntries(Object.entries(currentValues).filter(([key, value]) => visibleIds.has(key) && !isEmptyFormAnswer(value)));
       let checkinId: string | undefined;
       try {
-        const receipt = JSON.parse(window.localStorage.getItem(`zaproll_checkin_${template.sessionId}`) || 'null');
+        const receipt = readCheckInReceipt(template.sessionId!);
         if (typeof receipt?.checkin_id === 'string') checkinId = receipt.checkin_id;
       } catch { /* Dynamic identity questions can still identify the respondent. */ }
       await submitEvaluationFeedback(template.eventId!, { session_id: template.sessionId!, ...(checkinId ? { checkin_id: checkinId } : {}), answers });
+      clearCheckInReceipt(template.sessionId!);
       setResult('success');
     } catch (error: any) {
       const status = error.response?.status; const body = error.response?.data || {};
       if (status === 410) setState('closed');
       else if (status === 409) setResult('duplicate');
-      else if (status === 400) { setSubmitError(body.message || 'Review the highlighted answers.'); Object.entries(body.fields || {}).forEach(([key, message]) => methods.setError(key, { type: 'server', message: String(message) })); }
-      else if (status === 503) setSubmitError(body.message || 'The feedback service is temporarily unavailable.');
-      else if (status === 404) setSubmitError(body.message || 'The feedback form or session was not found.');
-      else setSubmitError(body.message || 'Feedback submission failed.');
+      else if (status === 400) { setSubmitError('Review the highlighted answers and try again.'); Object.entries(body.fields || {}).forEach(([key, message]) => methods.setError(key, { type: 'server', message: String(message) })); }
+      else if (status === 503) setSubmitError('The feedback service is temporarily unavailable. Please try again shortly.');
+      else if (status === 404) setSubmitError('This feedback form or session is no longer available. Please confirm the link with the event organizers.');
+      else setSubmitError('We could not submit your feedback. Please try again or contact the event organizers.');
     } finally { setSubmitBusy(false); }
   };
   const activeFieldIds = currentQuestions.flatMap(question => {
@@ -98,14 +103,14 @@ const EvaluationPage: React.FC = () => {
     else await submit();
   };
 
-  if (state === 'loading') return <div className="glass-card mx-auto max-w-3xl p-6">Loading feedback form…</div>;
-  if (state === 'closed') return <div role="status" className="glass-card mx-auto max-w-3xl p-6">This feedback form is closed.</div>;
-  if (state === 'unavailable' || !template) return <div role="alert" className="glass-card mx-auto max-w-3xl p-6">{loadError || 'Feedback form is unavailable.'}</div>;
-  if (result) return <div role="status" className="glass-card mx-auto max-w-3xl p-6"><h1 className="text-xl font-bold text-white">{result === 'duplicate' ? 'Feedback already submitted' : 'Feedback submitted'}</h1><p className="mt-2 text-app-text-secondary">{result === 'success' ? 'Thank you for sharing your feedback.' : 'An existing response is already recorded for this session.'}</p></div>;
+  if (state === 'loading') return <PublicStatusCard title="Loading Feedback Form" description="Please wait while we load the current session evaluation." tone="neutral" statusLabel="Loading" />;
+  if (state === 'closed') return <PublicStatusCard title="Evaluation is Closed" description="This feedback form is no longer accepting responses. Please contact the event organizers if you need assistance." tone="warning" statusLabel="Closed" />;
+  if (state === 'unavailable' || !template) return <PublicStatusCard title="Feedback Form Unavailable" description={loadError || 'This feedback form is unavailable. Please verify the link or contact the event organizers.'} tone="error" statusLabel="Unavailable" actionLabel="Try Again" onAction={() => window.location.reload()} />;
+  if (result) return <PublicStatusCard title={result === 'duplicate' ? 'Feedback Already Submitted' : 'Feedback Submitted'} description={result === 'success' ? 'Thank you for sharing your feedback.' : 'A response has already been recorded for this session.'} tone={result === 'success' ? 'success' : 'info'} statusLabel={result === 'success' ? 'Complete' : 'Already Received'} />;
 
   return <main className="glass-card mx-auto max-w-3xl overflow-hidden">
     {template.title && <header className="border-b border-white/10 p-6 md:p-8"><h1 className="text-2xl font-bold text-white">{template.title}</h1></header>}
-    <div className="space-y-3 p-6 md:p-8"><FormProvider {...methods}><div className="space-y-6">{currentPage?.title && <h2 className="text-lg font-semibold text-white">{currentPage.title}</h2>}{pages.length > 1 && <p className="text-xs text-app-text-muted">{pageIndex + 1} / {pages.length}</p>}{currentPage?.description && <p className="whitespace-pre-wrap text-sm text-app-text-secondary">{currentPage.description}</p>}{currentQuestions.map(question => <div key={question.id}><DynamicQuestionRenderer question={question as any} />{(methods.formState.errors as any)[question.id] && <p role="alert" className="mt-1 text-xs text-app-danger">{String((methods.formState.errors as any)[question.id]?.message || 'Check this response.')}</p>}</div>)}{submitError && <p role="alert" className="text-sm text-app-danger">{submitError}</p>}<div className="flex justify-between gap-3">{pageIndex > 0 ? <button type="button" onClick={() => setPageIndex(index => index - 1)} className="rounded border border-white/15 px-4 py-2 text-sm text-white">Back</button> : <span />}<LoadingButton type="button" isLoading={submitBusy} onClick={advance} loadingText="Submitting…">{pageIndex < pages.length - 1 ? 'Next' : 'Submit feedback'}</LoadingButton></div></div></FormProvider></div>
+    <div className="space-y-3 p-6 md:p-8"><FormProvider {...methods}><div className="space-y-6">{currentPage?.title && <h2 className="text-lg font-semibold text-white">{currentPage.title}</h2>}{pages.length > 1 && <p className="text-xs text-app-text-muted">{pageIndex + 1} / {pages.length}</p>}{currentPage?.description && <p className="whitespace-pre-wrap text-sm text-app-text-secondary">{currentPage.description}</p>}{currentQuestions.map(question => <div key={question.id}><DynamicQuestionRenderer question={question as any} />{(methods.formState.errors as any)[question.id] && <p role="alert" className="mt-1 text-xs text-app-danger">{String((methods.formState.errors as any)[question.id]?.message || 'Check this response.')}</p>}</div>)}{submitError && <PublicStatusCard title="Unable to Submit Feedback" description={submitError} tone="error" statusLabel="Submission" />}{Object.keys(methods.formState.errors).length > 0 && submitError && <PublicStatusCard title="Review Your Answers" description="One or more responses need attention before the form can be submitted." tone="warning" statusLabel="Action Needed" /> }<div className="flex justify-between gap-3">{pageIndex > 0 ? <button type="button" onClick={() => setPageIndex(index => index - 1)} className="rounded border border-white/15 px-4 py-2 text-sm text-white">Back</button> : <span />}<LoadingButton type="button" isLoading={submitBusy} onClick={advance} loadingText="Submitting…">{pageIndex < pages.length - 1 ? 'Next' : 'Submit feedback'}</LoadingButton></div></div></FormProvider></div>
   </main>;
 };
 

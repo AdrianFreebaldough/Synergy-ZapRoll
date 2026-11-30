@@ -27,7 +27,6 @@ const templatePattern = (question: AttendanceQuestion) => {
 const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ question }) => {
   const { register, control, setValue, clearErrors, formState: { errors } } = useFormContext<Record<string, any>>();
   const value = useWatch({ control, name: question.id });
-  const allValues = useWatch({ control }) || {};
   const rawType = String(question.type ?? (question as any).question_type ?? (question as any).questionType ?? (question as any).inputType ?? (question as any).input_type ?? (question as any).field_type ?? '').trim().toLowerCase().replace(/[ -]/g, '_');
   const typeAliases: Record<string, string> = {
     short_answer: 'text', short_text: 'text', textarea: 'paragraph', paragraph: 'paragraph', long_answer: 'paragraph', long_text: 'paragraph',
@@ -72,7 +71,8 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
   const fieldError = (errors as any)[question.id]?.message as string | undefined;
   const label = question.label || '';
   const showIf = (question as any).showIf ?? (question as any).show_if;
-  const conditionValue = showIf ? allValues[String(showIf.questionId ?? showIf.question_id ?? '')] : undefined;
+  const conditionQuestionId = showIf ? String(showIf.questionId ?? showIf.question_id ?? '') : '';
+  const conditionValue = useWatch({ control, name: conditionQuestionId || '__no_condition_question' });
   const conditionExpected = showIf?.equals ?? showIf?.value;
   const conditionMet = !showIf || (Array.isArray(conditionValue)
     ? conditionValue.some(item => String(item) === String(conditionExpected))

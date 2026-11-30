@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FormProvider, useForm } from 'react-hook-form';
+import { FormProvider, useForm, useWatch } from 'react-hook-form';
 import { useParams, useSearchParams } from 'react-router-dom';
 import LoadingButton from '../components/ui/LoadingButton';
 import DynamicQuestionRenderer from '../components/forms/DynamicQuestionRenderer';
+import PublicStatusCard from '../components/ui/PublicStatusCard';
 import { normalizeParticipantName, normalizeParticipantNameAnswers } from '../utils/participantNames';
 import {
   checkEventParticipantDuplicate,
@@ -48,8 +49,9 @@ const PublicPreRegistrationPage: React.FC = () => {
   const [roleFormLoading, setRoleFormLoading] = useState(false);
   const [roleError, setRoleError] = useState('');
   const [submissionBusy, setSubmissionBusy] = useState(false);
-  const [submissionResult, setSubmissionResult] = useState<{ emailSent: boolean } | null>(null);
+  const [submissionResult, setSubmissionResult] = useState<{ emailQueued: boolean } | null>(null);
   const [submissionError, setSubmissionError] = useState('');
+  const [submissionErrorKind, setSubmissionErrorKind] = useState<'error' | 'capacity' | 'duplicate' | 'session' | 'info'>('error');
   const [submissionFields, setSubmissionFields] = useState<Record<string, string>>({});
   const [duplicateCheck, setDuplicateCheck] = useState<{ value: string; exists: boolean; checking: boolean; message: string }>({ value: '', exists: false, checking: false, message: '' });
   const duplicateRequest = useRef(0);
@@ -142,13 +144,12 @@ const PublicPreRegistrationPage: React.FC = () => {
     () => (roleForm?.pages || []).flatMap(page => page.questions || []),
     [roleForm],
   );
-  const answers = methods.watch();
   const categoryQuestion = questions.find(question => /^(participant_category|category)$/i.test(question.id)
     || /participant category/i.test(`${question.label || ''}`));
   const roleQuestion = questions.find(question => /^(role_id|participant_role|role)$/i.test(question.id)
     || /participant role/i.test(`${question.label || ''}`));
-  const categoryAnswer = String((categoryQuestion && answers[categoryQuestion.id]) ?? '');
-  const roleAnswer = String((roleQuestion && answers[roleQuestion.id]) ?? '');
+  const categoryAnswer = String(useWatch({ control: methods.control, name: categoryQuestion?.id || '__no_category_question' }) ?? '');
+  const roleAnswer = String(useWatch({ control: methods.control, name: roleQuestion?.id || '__no_role_question' }) ?? '');
   const selectedCategory = participantCategories.find(category => category.value.toLowerCase() === categoryAnswer.toLowerCase()
     || String(category.label || '').toLowerCase() === categoryAnswer.toLowerCase());
   const roles = eventConfig?.roles || [];
@@ -163,7 +164,7 @@ const PublicPreRegistrationPage: React.FC = () => {
   const duplicateFieldId = duplicateByStudentNumber
     ? String(studentNumberQuestion?.id)
     : String(questions.find(question => String(question.subtype || '').toLowerCase() === 'email' || /email/i.test(`${question.id} ${question.label}`))?.id || 'email');
-  const watchedDuplicateValue = String(methods.watch(duplicateFieldId) ?? '').trim();
+  const watchedDuplicateValue = String(useWatch({ control: methods.control, name: duplicateFieldId }) ?? '').trim();
   const checkDuplicateNow = useCallback(async (value: string, student: boolean) => {
     const normalizedValue = student ? value.trim() : value.trim().toLowerCase();
     const eligible = student ? Boolean(normalizedValue) : /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedValue);
@@ -202,6 +203,7 @@ const PublicPreRegistrationPage: React.FC = () => {
     if (submissionLock.current) return;
     submissionLock.current = true;
     setSubmissionError('');
+    setSubmissionErrorKind('error');
     setSubmissionFields({});
     const submittedAnswers = normalizeParticipantNameAnswers(answersData, questions);
     const fullName = normalizeParticipantName(submittedAnswers.full_name);
@@ -209,10 +211,10 @@ const PublicPreRegistrationPage: React.FC = () => {
     if (!selectedRole || !roleForm) { setSubmissionError('The registration template must identify a participant category.'); submissionLock.current = false; return; }
     const submittedDuplicateValue = String(answersData[duplicateFieldId] || '').trim();
     if (duplicateCheck.exists && duplicateCheck.value.toLowerCase() === submittedDuplicateValue.toLowerCase()) {
-      setSubmissionError(duplicateCheck.message); submissionLock.current = false; return;
+      setSubmissionErrorKind('duplicate'); setSubmissionError(duplicateCheck.message); submissionLock.current = false; return;
     }
     if (duplicateCheck.checking && duplicateCheck.value.toLowerCase() === submittedDuplicateValue.toLowerCase()) {
-      setSubmissionError('Checking whether this participant is already registered.'); submissionLock.current = false; return;
+      setSubmissionErrorKind('info'); setSubmissionError('Checking whether this participant is already registered.'); submissionLock.current = false; return;
     }
     setSubmissionBusy(true);
     try {
@@ -256,6 +258,7 @@ const PublicPreRegistrationPage: React.FC = () => {
         }
         if (selectedSessionIds.length === 0) {
           setSubmissionError('Choose at least one session across Day 1 to Day 3.');
+          setSubmissionErrorKind('session');
           submissionLock.current = false;
           return;
         }
@@ -265,45 +268,43 @@ const PublicPreRegistrationPage: React.FC = () => {
       if (consent) metadata.privacy_acknowledgment = consent;
       const payload: PreRegistrationPayload = { ...(fullName ? { full_name: fullName } : {}), ...(email ? { email } : {}), role_id: selectedRole.id, metadata };
       const response = await submitEventPreRegistration(eventId, payload);
-      setSubmissionResult({ emailSent: response.body?.data?.email_sent === true });
+      setSubmissionResult({ emailQueued: response.body?.data?.email_queued === true });
     } catch (error: any) {
       const statusCode = error.response?.status;
       const body = error.response?.data || {};
       if (statusCode === 410) setStatus('closed');
       else if (statusCode === 400) {
         setSubmissionFields(body.fields || body.errors || {});
-        setSubmissionError(body.message || 'Review the highlighted answers and try again.');
-      } else if (statusCode === 409) setSubmissionError(body.reason || body.message || 'This participant category is full.');
-      else if (statusCode === 401 || statusCode === 503) setSubmissionError(body.message || 'The registration service is temporarily unavailable. Please try again later.');
-      else setSubmissionError(body.message || 'Unable to submit registration. Please try again.');
+        setSubmissionError('Review the highlighted answers and try again.');
+      } else if (statusCode === 409) {
+        const duplicate = /already registered|already exists/i.test(String(body.reason || body.message || ''));
+        setSubmissionErrorKind(duplicate ? 'duplicate' : 'capacity');
+        setSubmissionError(duplicate
+          ? 'This participant is already registered for this event. Contact the event organizers if you need help.'
+          : 'This participant category or a selected session has reached capacity. Please review your choices or contact the event organizers.');
+      } else if (statusCode === 401 || statusCode === 503) setSubmissionError('The registration service is temporarily unavailable. Please try again shortly or contact the event organizers.');
+      else setSubmissionError('We could not submit your registration. Please try again or contact the event organizers.');
     } finally {
       setSubmissionBusy(false);
       submissionLock.current = false;
     }
   };
 
-  if (status === 'loading') return <div className="glass-card p-6">Loading pre-registration…</div>;
-  if (status === 'closed') return <div className="glass-card p-6" role="status">Pre-registration is closed.</div>;
-  if (status === 'unavailable') return <div className="glass-card p-6" role="alert">{submissionError || 'Pre-registration is unavailable.'}</div>;
-  if (submissionResult) return <div className="glass-card p-6" role="status">
-    <h1 className="text-xl font-bold text-white">Registration Confirmed</h1>
-    <p className="mt-2 text-app-text-secondary">Your pre-registration has been successfully recorded.</p>
-    {submissionResult.emailSent
-      ? <p className="mt-3 text-sm text-app-text-secondary">Please take a screenshot of this page for your records. We have also sent a registration confirmation to your email address—please check your inbox (and spam/junk folder) for your event details.</p>
-      : <p className="mt-3 text-sm text-app-text-secondary">Your pre-registration has been successfully recorded, but we could not send the confirmation email. Please take a screenshot of this page and contact the event organizers for your event details.</p>}
-  </div>;
+  if (status === 'loading') return <PublicStatusCard title="Loading Registration Form" description="Please wait while we load the current event form." tone="neutral" statusLabel="Loading" />;
+  if (status === 'closed') return <PublicStatusCard title="Registration is Currently Closed" description="Pre-registration is not accepting responses at this time. Please contact the event organizers for updates." tone="warning" statusLabel="Closed" />;
+  if (status === 'unavailable') return <PublicStatusCard title="Registration Form Unavailable" description="We could not load a valid registration form for this link. Check the link or contact the event organizers for assistance." tone="error" statusLabel="Unavailable" actionLabel="Try Again" onAction={() => window.location.reload()} />;
+  if (submissionResult) return <PublicStatusCard title="Registration Confirmed" description={<>Your pre-registration has been successfully recorded. Please take a screenshot of this page for your records. {submissionResult.emailQueued ? 'A registration confirmation is being sent to your email address. Please check your inbox (and spam/junk folder) for your event details.' : 'An email confirmation could not be queued. Please contact the event organizers for your event details.'}</>} tone="success" statusLabel="Complete" />;
 
   return <main className="max-w-3xl mx-auto glass-card p-5 md:p-8">
-    {submissionError && <div role="alert" className="mt-5 rounded-lg border border-app-danger/30 bg-app-danger/10 p-3 text-sm text-app-danger">{submissionError}</div>}
+    {submissionError && <PublicStatusCard className="mt-5" tone={submissionErrorKind === 'session' || submissionErrorKind === 'capacity' ? 'warning' : submissionErrorKind === 'duplicate' || submissionErrorKind === 'info' ? 'info' : 'error'} statusLabel={submissionErrorKind === 'capacity' ? 'Capacity' : submissionErrorKind === 'duplicate' ? 'Already Registered' : submissionErrorKind === 'session' ? 'Action Needed' : submissionErrorKind === 'info' ? 'Checking' : 'Submission'} title={submissionErrorKind === 'capacity' ? 'Capacity Reached' : submissionErrorKind === 'duplicate' ? 'Registration Already Exists' : submissionErrorKind === 'session' ? 'Choose a Session' : submissionErrorKind === 'info' ? 'Please Wait' : 'Unable to Submit Registration'} description={submissionError} />}
     <FormProvider {...methods}>
       <form className="mt-6 space-y-6" onSubmit={handleSubmit(submit)} onBlurCapture={event => {
         const fieldId = event.target.getAttribute('name') || '';
         if (fieldId === duplicateFieldId) void checkDuplicateNow(String(methods.getValues(fieldId) || ''), duplicateByStudentNumber);
       }} noValidate>
-        {roleFormLoading && <p role="status" className="text-sm text-app-text-secondary">Loading category questions…</p>}
-        {roleError && <p role="alert" className="text-sm text-app-danger">{roleError}</p>}
+        {roleFormLoading && <PublicStatusCard className="my-4" title="Loading Form Questions" description="Please wait while we prepare the registration form." tone="neutral" statusLabel="Loading" />}
+        {roleError && <PublicStatusCard className="my-4" title="Form Questions Unavailable" description="We could not load the registration questions. Please try again or contact the event organizers." tone="error" statusLabel="Unavailable" actionLabel="Try Again" onAction={() => window.location.reload()} />}
         {roleForm && <div className="space-y-6">
-          {eventId.toLowerCase() === CCS_SUMMIT_EVENT_ID && <p className="text-sm text-app-text-secondary">Choose at least one session across Day 1 to Day 3.</p>}
           {roleForm.description && roleForm.description !== roleForm.pages[0]?.description && <p className="text-sm text-app-text-secondary">{roleForm.description}</p>}
           {roleForm.pages.map((page, index) => <section key={page.id || `${page.title}-${index}`} className="space-y-5">
             {page.title && <h2 className="text-xl font-semibold text-white">{page.title}</h2>}
@@ -312,7 +313,7 @@ const PublicPreRegistrationPage: React.FC = () => {
           </section>)}
         </div>}
 
-        {submissionFields && Object.entries(submissionFields).filter(([key]) => !questions.some(question => question.id === key) && key !== 'full_name' && key !== 'email' && key !== 'role_id').map(([key, message]) => <p key={key} role="alert" className="text-xs text-app-danger">{message}</p>)}
+        {submissionFields && Object.entries(submissionFields).filter(([key]) => !questions.some(question => question.id === key) && key !== 'full_name' && key !== 'email' && key !== 'role_id').length > 0 && <PublicStatusCard className="my-4" title="Review These Details" description="Please correct the following items before submitting." tone="error" statusLabel="Action Needed"><ul className="space-y-1 text-left">{Object.entries(submissionFields).filter(([key]) => !questions.some(question => question.id === key) && key !== 'full_name' && key !== 'email' && key !== 'role_id').map(([key, message]) => <li key={key}>{key.replace(/_/g, ' ')}: {message}</li>)}</ul></PublicStatusCard>}
         <LoadingButton type="submit" isLoading={submissionBusy} disabled={!selectedRoleId || !roleForm || roleFormLoading || duplicateCheck.checking || duplicateCheck.exists} loadingText="Submitting registration…">Submit pre-registration</LoadingButton>
       </form>
     </FormProvider>

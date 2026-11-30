@@ -2,10 +2,12 @@
 import { FormProvider, useForm } from 'react-hook-form';
 import { useParams, useSearchParams } from 'react-router-dom';
 import LoadingButton from '../components/ui/LoadingButton';
+import PublicStatusCard from '../components/ui/PublicStatusCard';
 import { fetchAttendanceForm, fetchWalkInEventForm, submitAttendanceCheckIn } from '../services/eventWorkspaceService';
 import DynamicQuestionRenderer from '../components/forms/DynamicQuestionRenderer';
 import { isParticipantNameField, normalizeParticipantName, normalizeParticipantNameAnswers } from '../utils/participantNames';
 import { isEmptyFormAnswer } from '../utils/dynamicForm';
+import { clearCheckInReceipt, readCheckInReceipt, storeCheckInReceipt } from '../utils/checkInReceiptStorage';
 
 type AnyRecord = Record<string, any>;
 type WalkInValues = { session_id: string; full_name: string; email: string; role_id: string; category: string; metadata: Record<string, unknown>; [key: string]: any };
@@ -19,13 +21,12 @@ const SUMMIT_CATEGORIES = [
   { label: 'Alumni', role: 'Alumni' },
   { label: 'Other', role: 'Other' },
 ];
-const receiptKey = (sessionId: string) => `zaproll_checkin_${sessionId}`;
 function readReceipt(sessionId: string): Receipt | null {
   if (!sessionId || typeof window === 'undefined') return null;
   try {
-    const value = JSON.parse(window.localStorage.getItem(receiptKey(sessionId)) || 'null');
+    const value = readCheckInReceipt(sessionId);
     if (!value?.checkin_id || !Number.isFinite(Date.parse(String(value.checked_in_at || '')))) return null;
-    return { sessionId, id: String(value.checkin_id), time: String(value.checked_in_at), created: false, title: value.session_title, name: value.participant_name };
+    return { sessionId, id: String(value.checkin_id), time: String(value.checked_in_at), created: false, title: String(value.session_title || '') || undefined, name: String(value.participant_name || '') || undefined };
   } catch { return null; }
 }
 function fieldDefinitions(value: unknown): Array<{ id: string; required: boolean; options: Array<{ value: string; label: string }> }> {
@@ -70,6 +71,7 @@ const PublicWalkInPage: React.FC = () => {
   const [status, setStatus] = useState<'loading' | 'ready' | 'closed' | 'error'>('loading');
   const [config, setConfig] = useState<any>(null);
   const [pageError, setPageError] = useState('');
+  const [pageErrorKind, setPageErrorKind] = useState<'error' | 'capacity'>('error');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [sessionForm, setSessionForm] = useState<any>(null);
@@ -115,7 +117,7 @@ const PublicWalkInPage: React.FC = () => {
     }).catch((error: any) => {
       if (!active) return;
       const code = error.response?.status;
-      setPageError(error.response?.data?.message || 'Unable to load walk-in check-in.');
+      setPageError('We could not load walk-in check-in for this event. Please verify the link or contact the event organizers.');
       setStatus(code === 410 ? 'closed' : 'error');
     });
     return () => { active = false; };
@@ -130,7 +132,7 @@ const PublicWalkInPage: React.FC = () => {
     void fetchAttendanceForm(selectedSessionId).then(result => {
       if (active) setSessionForm(result.data);
     }).catch((error: any) => {
-      if (active && error.response?.status !== 404 && error.response?.status !== 410) setPageError('Unable to load the optional session questions.');
+      if (active && error.response?.status !== 404 && error.response?.status !== 410) setPageError('Some session questions could not be loaded. Please try again or contact the event organizers.');
     });
     return () => { active = false; };
   }, [selectedSessionId, session?.id]);
@@ -141,7 +143,7 @@ const PublicWalkInPage: React.FC = () => {
   }, [selectedSessionId]);
 
   const submit = async (values: WalkInValues) => {
-    setPageError(''); setFieldErrors({});
+    setPageError(''); setPageErrorKind('error'); setFieldErrors({});
     const resolvedRole = summit
       ? (category?.student ? (config?.roles || []).find((role: AnyRecord) => String(role.name).toLowerCase() === 'student') : (config?.roles || []).find((role: AnyRecord) => String(role.name).toLowerCase() === String(category?.role || '').toLowerCase()))
       : selectedRole;
@@ -178,38 +180,43 @@ const PublicWalkInPage: React.FC = () => {
       const data = result.body?.data;
       const saved: Receipt = { sessionId: values.session_id, id: String(data?.checkin_id || ''), time: String(data?.checked_in_at || ''), created: data?.created === true, title: session.title, name: normalizeParticipantName(values.full_name) };
       if (!saved.id || !Number.isFinite(Date.parse(saved.time))) throw new Error('The check-in response did not include a valid receipt.');
-      try { window.localStorage.setItem(receiptKey(saved.sessionId), JSON.stringify({ checkin_id: saved.id, checked_in_at: saved.time, participant_name: saved.name, session_title: saved.title })); } catch { /* Keep the receipt visible in memory. */ }
+      try { storeCheckInReceipt(saved.sessionId, { checkin_id: saved.id, checked_in_at: saved.time, participant_name: saved.name, session_title: saved.title }); } catch { /* Keep the receipt visible in memory. */ }
       setReceipt(saved);
     } catch (error: any) {
       const body = error.response?.data || {};
       setFieldErrors(body.fields || {});
       if (error.response?.status === 410) { setStatus('closed'); return; }
-      setPageError(body.message || 'Unable to submit walk-in check-in. Please try again.');
+      if (/capacity|full/i.test(String(body.message || ''))) {
+        setPageErrorKind('capacity');
+        setPageError('This session or participant category has reached capacity. Please select another available session or ask the check-in desk for assistance.');
+      } else setPageError('We could not submit your walk-in check-in. Please review your details or ask the event check-in desk for assistance.');
     }
   };
 
   const fullNameRegistration = methods.register('full_name', { required: 'Full name is required.' });
 
-  if (status === 'loading') return <div className="glass-card mx-auto max-w-3xl p-6">Loading walk-in form…</div>;
-  if (status === 'closed') return <div className="glass-card mx-auto max-w-3xl p-6" role="status"><h1 className="text-xl font-bold text-white">Walk-in check-in is closed.</h1></div>;
-  if (status === 'error') return <div className="glass-card mx-auto max-w-3xl p-6" role="alert">{pageError}</div>;
-  if (receipt && receipt.sessionId === selectedSessionId) return <div className="glass-card mx-auto max-w-3xl p-6" role="status"><h1 className="text-xl font-bold text-white">{receipt.created ? 'Check-in confirmed!' : 'You are already checked in for this session'}</h1><p className="mt-2 text-app-text-secondary">{receipt.title || 'Selected session'}</p>{receipt.name && <p className="mt-1 text-app-text-secondary">{receipt.name}</p>}<p className="mt-2 text-sm text-app-text-muted">Check-in ID: {receipt.id}</p><p className="mt-1 text-sm text-app-text-muted">Checked in: {new Date(receipt.time).toLocaleString()}</p><button type="button" className="mt-5 rounded-lg border border-white/15 px-4 py-2 text-sm text-white" onClick={() => { window.localStorage.removeItem(receiptKey(receipt.sessionId)); setReceipt(null); methods.reset({ session_id: selectedSessionId, metadata: {} }); }}>Clear receipt and check in another participant</button></div>;
+  if (status === 'loading') return <PublicStatusCard title="Loading Walk-In Form" description="Please wait while we load the available sessions." tone="neutral" statusLabel="Loading" />;
+  if (status === 'closed') return <PublicStatusCard title="Walk-In Check-In is Closed" description="Walk-in registration is not currently available for this event. Please contact the event organizers for assistance." tone="warning" statusLabel="Closed" />;
+  if (status === 'error') return <PublicStatusCard title="Walk-In Form Unavailable" description={pageError || 'We could not load this form. Please verify the link or contact the event organizers.'} tone="error" statusLabel="Unavailable" actionLabel="Try Again" onAction={() => window.location.reload()} />;
+  if (receipt && receipt.sessionId === selectedSessionId) return <PublicStatusCard title={receipt.created ? 'Check-in Confirmed' : 'Already Checked In'} description={receipt.created ? 'Your attendance has been recorded for this session.' : 'Your original attendance record is saved for this session.'} tone="success" statusLabel="Attendance Recorded" actionLabel="Check In Another Participant" onAction={() => { clearCheckInReceipt(receipt.sessionId); setReceipt(null); methods.reset({ session_id: selectedSessionId, metadata: {} }); }}>
+    <p>{receipt.title || 'Selected session'}</p>{receipt.name && <p>{receipt.name}</p>}<p className="mt-2 text-xs text-app-text-muted">Checked in {new Date(receipt.time).toLocaleString()}</p>
+  </PublicStatusCard>;
 
   return <main className="glass-card mx-auto max-w-3xl p-5 md:p-8">
     <h1 className="text-xl font-bold text-white">{config?.event?.name || 'Walk-in check-in'}</h1>
     <p className="mt-2 text-sm text-app-text-secondary">Select an open session and enter your participant details.</p>
-    {requestedSessionNotice && <div role="alert" className="mt-4 rounded-lg border border-app-danger/30 bg-app-danger/10 p-3 text-sm text-app-danger">{requestedSessionNotice}</div>}
-    {pageError && <div role="alert" className="mt-4 rounded-lg border border-app-danger/30 bg-app-danger/10 p-3 text-sm text-app-danger">{pageError}</div>}
-    {!config?.sessions?.length ? <p className="mt-5 text-app-text-secondary">No sessions are currently accepting check-ins.</p> : <FormProvider {...methods}><form className="mt-5 space-y-5" onSubmit={handleSubmit(submit)} noValidate>
+    {requestedSessionNotice && <PublicStatusCard className="mt-4" title="Requested Session Unavailable" description="The session in this link is currently closed or full. Choose another available session or contact the event check-in desk." tone="warning" statusLabel="Session Notice" />}
+    {pageError && <PublicStatusCard className="mt-4" title={pageErrorKind === 'capacity' ? 'Capacity Reached' : 'Unable to Complete Check-In'} description={pageError} tone={pageErrorKind === 'capacity' ? 'warning' : 'error'} statusLabel={pageErrorKind === 'capacity' ? 'Capacity' : 'Submission'} />}
+    {!config?.sessions?.length ? <PublicStatusCard className="mt-5" title="No Sessions Available" description="There are no sessions currently accepting walk-in check-ins. Please check with the event organizers." tone="info" statusLabel="Information" /> : <FormProvider {...methods}><form className="mt-5 space-y-5" onSubmit={handleSubmit(submit)} noValidate>
       <label className="block space-y-1 text-sm text-white">Session *<select className="w-full glass-input px-3 py-2" {...register('session_id', { required: true })}><option value="">Select an open session</option>{config.sessions.map((item: AnyRecord) => <option key={item.id} value={item.id} disabled={item.full}>{item.title}{item.venue ? ` · ${item.venue}` : ''}{item.full ? ' · Full' : item.remainingSeats !== null && item.remainingSeats !== undefined ? ` · ${item.remainingSeats} seats remaining` : ''}</option>)}</select>{fieldErrors.session_id && <span role="alert" className="text-xs text-app-danger">{fieldErrors.session_id}</span>}</label>
-      {session?.full && <p role="alert" className="text-sm text-app-danger">This session is full.</p>}
+      {session?.full && <PublicStatusCard className="my-3" title="Session Capacity Reached" description="This session is full. Select another available session or ask the event check-in desk for assistance." tone="warning" statusLabel="Full" />}
       <label className="block space-y-1 text-sm text-white">Full name *<input className="w-full glass-input px-3 py-2" {...fullNameRegistration} onChange={event => { event.currentTarget.value = event.currentTarget.value.toUpperCase(); void fullNameRegistration.onChange(event); }} onBlur={event => { void fullNameRegistration.onBlur(event); const normalized = normalizeParticipantName(event.currentTarget.value); event.currentTarget.value = normalized; methods.setValue('full_name', normalized, { shouldDirty: true, shouldValidate: true }); }} /></label>
       <label className="block space-y-1 text-sm text-white">Email *<input type="email" className="w-full glass-input px-3 py-2" {...register('email', { required: 'Email is required.', pattern: { value: /^[^\s@]+@[^\s@]+\.[^\s@]+$/, message: 'Enter a valid email address.' } })} /></label>
       {summit ? <>
         <label className="block space-y-1 text-sm text-white">Participant category *<select className="w-full glass-input px-3 py-2" {...register('category', { required: true, onChange: () => methods.setValue('metadata', {}) })}><option value="">Select a category</option>{SUMMIT_CATEGORIES.map(item => <option key={item.label} value={item.label} disabled={!item.student && !(config?.roles || []).some((role: AnyRecord) => String(role.name).toLowerCase() === String(item.role).toLowerCase())}>{item.label}</option>)}</select></label>
         {category?.label === 'Other' && <label className="block space-y-1 text-sm text-white">Please specify *<input className="w-full glass-input px-3 py-2" {...register('metadata.participant_category_other', { required: true })} /></label>}
       </> : <label className="block space-y-1 text-sm text-white">Participant category *<select className="w-full glass-input px-3 py-2" {...register('role_id', { required: true, onChange: () => methods.setValue('metadata', {}) })}><option value="">Select a category</option>{config.roles.map((role: AnyRecord) => <option key={role.id} value={role.id}>{role.name}</option>)}</select></label>}
-      {category?.student && !config?.roles?.some((role: AnyRecord) => role.name === 'Student') && <p role="alert" className="text-sm text-app-danger">The Student participant role is unavailable.</p>}
+      {category?.student && !config?.roles?.some((role: AnyRecord) => role.name === 'Student') && <PublicStatusCard className="my-3" title="Student Registration Unavailable" description="The student participant category is not available for this event. Please ask the check-in desk for assistance." tone="warning" statusLabel="Unavailable" />}
       {selectedRole && metadataFields.map(field => { const required = field.required || Boolean(summit && category?.student && field.id === 'student_number'); const nameField = isParticipantNameField(field.id); const fieldRegistration = register(`metadata.${field.id}`, { required }); return <label key={field.id} className="block space-y-1 text-sm text-white">{field.id.replace(/_/g, ' ')}{required && ' *'}{field.options.length ? <select className="w-full glass-input px-3 py-2" {...fieldRegistration}><option value="">Select an option</option>{field.options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select> : <input className="w-full glass-input px-3 py-2" {...fieldRegistration} onChange={event => { if (nameField) event.currentTarget.value = event.currentTarget.value.toUpperCase(); void fieldRegistration.onChange(event); }} onBlur={event => { void fieldRegistration.onBlur(event); if (nameField) { const normalized = normalizeParticipantName(event.currentTarget.value); event.currentTarget.value = normalized; methods.setValue(`metadata.${field.id}`, normalized, { shouldDirty: true, shouldValidate: true }); } }} />}{fieldErrors[field.id] && <span role="alert" className="text-xs text-app-danger">{fieldErrors[field.id]}</span>}</label>; })}
       {category?.student && !metadataFields.some(field => field.id === 'student_number') && <label className="block space-y-1 text-sm text-white">Student number *<input className="w-full glass-input px-3 py-2" {...register('metadata.student_number', { required: true })} /></label>}
       {(sessionForm?.pages || []).map((page: AnyRecord) => <section key={page.id || page.title} className="space-y-4 border-t border-white/10 pt-4">{page.title && <h2 className="text-base font-semibold text-white">{page.title}</h2>}{page.description && <p className="text-sm text-app-text-secondary">{page.description}</p>}{(page.questions || []).map((question: AnyRecord) => <div key={question.id}><DynamicQuestionRenderer question={question as any} />{fieldErrors[question.id] && <p role="alert" className="mt-1 text-xs text-app-danger">{fieldErrors[question.id]}</p>}</div>)}</section>)}
