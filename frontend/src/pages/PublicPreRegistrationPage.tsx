@@ -25,60 +25,6 @@ const SESSION_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 
 const isEmpty = (value: unknown) => value === undefined || value === null || (typeof value === 'string' && value.trim() === '') || (Array.isArray(value) && value.length === 0);
 
-const questionValueSignature = (question: EventWorkspaceQuestion) => {
-  const type = String(question.type || '').trim().toLowerCase();
-  const label = normalizedChoice(question.label || '').replace(/\*/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-  return label ? `${type}:${label}` : '';
-};
-
-const sessionQuestion = (question: EventWorkspaceQuestion) => /^day_[123]_session_id$|^day_1_opening_sessions$/i.test(String(question.id || ''));
-const normalizedSessionOption = (value: unknown) => String(value ?? '').normalize('NFKC').toLowerCase()
-  .replace(/[\u2010-\u2015\u2212]/g, '-').replace(/\s+/g, ' ').trim();
-const questionOptionValues = (question: EventWorkspaceQuestion) => (question.options || []).flatMap((option: any) => {
-  if (typeof option === 'string' || typeof option === 'number') return [normalizedSessionOption(option)];
-  if (!option || typeof option !== 'object') return [];
-  return [option.value, option.session_id, option.sessionId, option.id, option.label, option.name]
-    .filter(value => value !== undefined && value !== null && String(value).trim())
-    .map(normalizedSessionOption);
-});
-
-function preserveAnswersAcrossTemplates(
-  previous: EventWorkspaceRoleFormResponse['data'],
-  next: EventWorkspaceRoleFormResponse['data'],
-  getValue: (name: string) => unknown,
-  setValue: (name: string, value: unknown) => void,
-) {
-  const previousQuestions = (previous.pages || []).flatMap(page => page.questions || []);
-  const nextQuestions = (next.pages || []).flatMap(page => page.questions || []);
-  const nextIds = new Set(nextQuestions.map(question => String(question.id)));
-  for (const previousQuestion of previousQuestions) {
-    if (sessionQuestion(previousQuestion) && !nextIds.has(String(previousQuestion.id))) {
-      setValue(previousQuestion.id, /^day_1_opening_sessions$/i.test(previousQuestion.id) ? [] : '');
-    }
-  }
-  for (const nextQuestion of nextQuestions) {
-    const signature = questionValueSignature(nextQuestion);
-    const previousQuestion = previousQuestions.find(question => question.id === nextQuestion.id)
-      || (signature ? previousQuestions.find(question => questionValueSignature(question) === signature) : undefined);
-    if (!previousQuestion) continue;
-    const previousValue = getValue(previousQuestion.id);
-    if (previousValue === undefined) continue;
-    if (sessionQuestion(nextQuestion)) {
-      const allowed = new Set(questionOptionValues(nextQuestion));
-      if (Array.isArray(previousValue)) {
-        const retained = previousValue.filter(value => allowed.has(normalizedSessionOption(value)));
-        setValue(nextQuestion.id, retained);
-      } else if (allowed.has(normalizedSessionOption(previousValue))) {
-        setValue(nextQuestion.id, previousValue);
-      } else {
-        setValue(nextQuestion.id, '');
-      }
-      continue;
-    }
-    if (signature) setValue(nextQuestion.id, previousValue);
-  }
-}
-
 const canonicalConsent = (question: EventWorkspaceQuestion | undefined, answer: unknown): 'agree' | 'decline' | '' => {
   const raw = normalizedChoice(answer);
   if (raw === 'agree' || raw === 'decline') return raw;
@@ -108,8 +54,8 @@ const PublicPreRegistrationPage: React.FC = () => {
   const [duplicateCheck, setDuplicateCheck] = useState<{ value: string; exists: boolean; checking: boolean; message: string }>({ value: '', exists: false, checking: false, message: '' });
   const duplicateRequest = useRef(0);
   const submissionLock = useRef(false);
-  // Keep values for fields temporarily unmounted by role-template changes,
-  // conditional visibility, or "Other" subfields.
+  // Keep entered answers stable while categories change; only conditional fields
+  // are cleared by the renderer when their showIf condition becomes false.
   const methods = useForm<AnswerValues>({ mode: 'onChange', shouldUnregister: false });
   const { handleSubmit, reset } = methods;
 
@@ -211,27 +157,6 @@ const PublicPreRegistrationPage: React.FC = () => {
   const roleIdFromForm = roles.some(role => role.id === roleForm?.roleId) ? roleForm?.roleId : '';
   const selectedRoleId = selectedCategory?.roleId || answeredRole?.id || categoryRole?.id || roleIdFromForm || (roles.length === 1 ? roles[0].id : '');
   const selectedRole = roles.find((role: EventWorkspaceRole) => role.id === selectedRoleId) || null;
-  useEffect(() => {
-    if (!roleForm || roles.length < 2 || !selectedRoleId || roleForm.roleId === selectedRoleId) return;
-    let active = true;
-    setRoleFormLoading(true);
-    setRoleError('');
-    fetchRolePreRegistrationForm(selectedRoleId).then(response => {
-      if (!active) return;
-      if (response.data?.eventId !== eventId || response.data?.roleId !== selectedRoleId) {
-        setRoleError('The selected participant category form does not match this event.');
-        return;
-      }
-      preserveAnswersAcrossTemplates(roleForm, response.data, methods.getValues, (name, value) => {
-        methods.setValue(name, value, { shouldDirty: false, shouldTouch: false, shouldValidate: false });
-      });
-      setRoleForm(response.data);
-    }).catch(error => {
-      if (!active) return;
-      setRoleError(error.response?.data?.message || 'Unable to load this participant category form.');
-    }).finally(() => { if (active) setRoleFormLoading(false); });
-    return () => { active = false; };
-  }, [eventId, methods.getValues, methods.setValue, roleForm, roles.length, selectedRoleId]);
   const isStudentCategory = /student/i.test(String(selectedRole?.name || selectedCategory?.label || selectedCategory?.value || ''));
   const studentNumberQuestion = questions.find(question => /student.?number/i.test(`${question.id} ${question.label}`));
   const duplicateByStudentNumber = isStudentCategory && Boolean(studentNumberQuestion);
