@@ -216,6 +216,16 @@ function isOpeningSessionsGroupChoice(value: unknown) {
   return label.includes('opening sessions') && label.includes('morning') && label.includes('afternoon');
 }
 
+function normalizeSessionLabel(value: unknown) {
+  return String(value ?? '').normalize('NFKC').toLowerCase()
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/\s+/g, ' ').trim();
+}
+
+function isSessionOptOutLabel(value: unknown) {
+  return /\b(?:not attending|no session|not participating|opt[ -]?out)\b/i.test(normalizeSessionLabel(value));
+}
+
 function sessionChoiceForSchedule(choice: any, schedules: any[]) {
   const initialLabel = typeof choice === 'string' || typeof choice === 'number'
     ? String(choice)
@@ -224,13 +234,13 @@ function sessionChoiceForSchedule(choice: any, schedules: any[]) {
   const identity = String(typeof choice === 'string' || typeof choice === 'number'
     ? choice
     : choice?.session_id ?? choice?.sessionId ?? choice?.id ?? choice?.value ?? '').trim();
-  const label = normalized(typeof choice === 'string' || typeof choice === 'number'
+  const label = normalizeSessionLabel(typeof choice === 'string' || typeof choice === 'number'
     ? choice
     : choice?.label ?? choice?.name ?? choice?.title ?? identity);
   const direct = schedules.find(schedule => String(schedule.id) === identity)
-    || schedules.find(schedule => normalized(schedule.title) === label)
-    || schedules.find(schedule => label && normalized(schedule.title).includes(label))
-    || schedules.find(schedule => label && normalized(schedule.title) && label.includes(normalized(schedule.title)));
+    || schedules.find(schedule => normalizeSessionLabel(schedule.title) === label)
+    || schedules.find(schedule => label && normalizeSessionLabel(schedule.title).includes(label))
+    || schedules.find(schedule => label && normalizeSessionLabel(schedule.title) && label.includes(normalizeSessionLabel(schedule.title)));
   if (direct) return direct;
 
   // Registration option labels often include venue/time text and omit words
@@ -295,6 +305,9 @@ async function hydrateRegistrationSessionOptions(eventId: string, pages: any[], 
         ? candidate
         : candidate?.label ?? candidate?.name ?? candidate?.title ?? candidate?.value ?? '');
       if (isOpeningSessionsGroupChoice(label)) return { value: String(candidate?.value ?? label), label };
+      if (/^day_3_session_id$/i.test(String(question.id)) && isSessionOptOutLabel(label)) {
+        return { value: String(candidate?.value ?? label), label };
+      }
       const schedule = sessionChoiceForSchedule(candidate, schedules || []);
       return schedule ? {
         value: String(schedule.id),
@@ -614,7 +627,7 @@ function questionRegex(question: any): RegExp | null {
   try { return new RegExp(source); } catch { return null; }
 }
 
-function validateMetadata(template: any, sourceMetadata: unknown, selectedCategory: any = null, sessionChoices: any[] = []) {
+function validateMetadata(template: any, sourceMetadata: unknown, selectedCategory: any = null) {
   const errors: Record<string, string> = {};
   const metadata = sourceMetadata && typeof sourceMetadata === 'object' && !Array.isArray(sourceMetadata)
     ? normalizeParticipantNameFields(sourceMetadata) as Record<string, unknown>
@@ -640,7 +653,6 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
     ...questions.map(question => String(question.id || '')).filter(Boolean),
     'participant_category',
   ]);
-  for (const choice of sessionChoices) if (choice?.day != null) allowedKeys.add(`day_${choice.day}_session_id`);
   if (studentNumberQuestion) allowedKeys.add('student_number');
   for (const question of questions) {
     if (question.hasOther && question.id) allowedKeys.add(`${question.id}_other`);
@@ -663,26 +675,40 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
   // like no session was chosen at insert time.
   const sessionSelections: Record<string, string | string[]> = {};
   const resolvedSessionIds: string[] = [];
+  const optedOutDays = new Set<number>();
   const resolveChoiceIds = (question: any, raw: unknown) => {
     const values = Array.isArray(raw) ? raw : [raw];
     const resolved = values.map(value => {
-      const option = questionOptions(question).find(item => item.value === String(value)
-        || item.label.toLowerCase() === String(value).trim().toLowerCase());
-      const candidate = String(option?.value || value).trim();
+      const option = questionOptions(question).find(item => normalizeSessionLabel(item.value) === normalizeSessionLabel(value)
+        || normalizeSessionLabel(item.label) === normalizeSessionLabel(value));
+      const candidate = String(option?.value || '').trim();
       return UUID_PATTERN.test(candidate) ? candidate : '';
     });
     return { ids: [...new Set(resolved.filter(Boolean))], valid: resolved.every(Boolean) };
   };
+  const isConfiguredOptOut = (question: any, value: unknown) => {
+    const option = questionOptions(question).find(item => normalizeSessionLabel(item.value) === normalizeSessionLabel(value)
+      || normalizeSessionLabel(item.label) === normalizeSessionLabel(value));
+    return Boolean(option && (isSessionOptOutLabel(option.label) || isSessionOptOutLabel(option.value)));
+  };
   for (const day of [1, 2, 3]) {
     const key = `day_${day}_session_id`;
     const rawValue = metadata[key];
-    if (isEmpty(rawValue)) continue;
     const question = questions.find(item => String(item.id || '').toLowerCase() === key);
+    if (!question || !questionIsVisible(question, metadata) || isEmpty(rawValue)) continue;
     if (day === 1 && isOpeningSessionsGroupChoice(rawValue)) continue;
+    if (day === 3 && isConfiguredOptOut(question, rawValue)) {
+      optedOutDays.add(day);
+      metadata.day_3_session_preference = questionOptions(question).find(item => normalizeSessionLabel(item.value) === normalizeSessionLabel(rawValue)
+        || normalizeSessionLabel(item.label) === normalizeSessionLabel(rawValue))?.label || String(rawValue);
+      delete metadata.day_3_session_id;
+      continue;
+    }
     const resolved = resolveChoiceIds(question, rawValue);
     const sessionIds = resolved.ids;
     if (!resolved.valid) errors[key] = `Choose a listed session for Day ${day}.`;
     if (sessionIds.length) {
+      metadata[key] = sessionIds[0];
       sessionSelections[String(day)] = sessionIds.length === 1 ? sessionIds[0] : sessionIds;
       resolvedSessionIds.push(...sessionIds);
       const option = questionOptions(question).find(item => item.value === sessionIds[0]);
@@ -697,6 +723,7 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
     if (!resolved.valid) errors.day_1_opening_sessions = 'Choose one or more listed opening sessions.';
     metadata.day_1_opening_sessions = sessionIds;
     if (sessionIds.length) {
+      metadata.day_1_session_id = sessionIds[0];
       sessionSelections['1'] = sessionIds.length === 1 ? sessionIds[0] : sessionIds;
       resolvedSessionIds.push(...sessionIds);
       const labels = sessionIds.map(id => questionOptions(openingQuestion).find(option => option.value === id)?.label || id);
@@ -710,27 +737,12 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
   for (const question of questions) {
     if (question.id && question.required && String(question.type).toLowerCase() !== 'header' && questionIsVisible(question, metadata)
       && !(String(question.id).toLowerCase() === 'day_1_session_id' && openingGroupSelected)
+      && !(String(question.id).toLowerCase() === 'day_3_session_id' && optedOutDays.has(3))
       && isEmpty(metadata[String(question.id)])) {
       errors[String(question.id)] = `${question.label || String(question.id)} is required.`;
     }
   }
   if (selectedCategory && isEmpty(metadata.participant_category)) errors.participant_category = 'Choose a participant category.';
-  if (sessionChoices.length) {
-    for (const day of [1, 2, 3]) {
-      const choicesForDay = sessionChoices.filter(choice => Number(choice.day) === day);
-      if (!choicesForDay.length) continue;
-      const key = `day_${day}_session_id`;
-      const value = String(metadata[key] ?? '');
-      if (day === 1 && isOpeningSessionsGroupChoice(value)) {
-        if (!openingQuestion) errors[key] = 'Choose one or more opening sessions.';
-        continue;
-      }
-      if (day < 3 && isEmpty(value)) errors[key] = `Choose a listed session for Day ${day}.`;
-      else if (!isEmpty(value) && !choicesForDay.some(choice => String(choice.id) === value || String(choice.value) === value || String(choice.session_id) === value)) {
-        errors[key] = `Choose a listed session for Day ${day}.`;
-      }
-    }
-  }
 
   for (const question of questions) {
     const id = String(question.id || '');
@@ -823,8 +835,6 @@ function validateMetadata(template: any, sourceMetadata: unknown, selectedCatego
   } else if (privacyQuestion?.required && (privacy === 'decline' || privacy === 'i do not agree')) {
     errors.privacy_acknowledgment = 'You must agree to the privacy notice to complete registration.';
   }
-
-  if (openingGroupSelected) delete metadata.day_1_session_id;
 
   for (const [key, value] of Object.entries(metadata)) {
     if (/^(student_number|.*(?:contact|phone|mobile|telephone).*)$/i.test(key) && value !== undefined && value !== null) {
@@ -990,7 +1000,7 @@ export const submitPreRegistration = async (req: Request, res: Response) => {
       if (option) submittedMetadata[key] = option.value;
     }
     failureStage = 'validate registration answers';
-    const { metadata, errors } = validateMetadata(template, submittedMetadata, selectedCategory || { value: submittedMetadata.participant_category }, sessionChoices);
+    const { metadata, errors } = validateMetadata(template, submittedMetadata, selectedCategory || { value: submittedMetadata.participant_category });
     if (Object.keys(errors).length) return res.status(400).json({ message: 'Review the highlighted answers.', fields: errors });
     if (privacyNoticeVersion) metadata.privacy_notice_version = privacyNoticeVersion;
 

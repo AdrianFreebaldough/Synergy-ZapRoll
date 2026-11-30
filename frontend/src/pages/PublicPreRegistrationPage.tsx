@@ -29,6 +29,17 @@ const questionValueSignature = (question: EventWorkspaceQuestion) => {
   return label ? `${type}:${label}` : '';
 };
 
+const sessionQuestion = (question: EventWorkspaceQuestion) => /^day_[123]_session_id$|^day_1_opening_sessions$/i.test(String(question.id || ''));
+const normalizedSessionOption = (value: unknown) => String(value ?? '').normalize('NFKC').toLowerCase()
+  .replace(/[\u2010-\u2015\u2212]/g, '-').replace(/\s+/g, ' ').trim();
+const questionOptionValues = (question: EventWorkspaceQuestion) => (question.options || []).flatMap((option: any) => {
+  if (typeof option === 'string' || typeof option === 'number') return [normalizedSessionOption(option)];
+  if (!option || typeof option !== 'object') return [];
+  return [option.value, option.session_id, option.sessionId, option.id, option.label, option.name]
+    .filter(value => value !== undefined && value !== null && String(value).trim())
+    .map(normalizedSessionOption);
+});
+
 function preserveAnswersAcrossTemplates(
   previous: EventWorkspaceRoleFormResponse['data'],
   next: EventWorkspaceRoleFormResponse['data'],
@@ -37,14 +48,32 @@ function preserveAnswersAcrossTemplates(
 ) {
   const previousQuestions = (previous.pages || []).flatMap(page => page.questions || []);
   const nextQuestions = (next.pages || []).flatMap(page => page.questions || []);
+  const nextIds = new Set(nextQuestions.map(question => String(question.id)));
+  for (const previousQuestion of previousQuestions) {
+    if (sessionQuestion(previousQuestion) && !nextIds.has(String(previousQuestion.id))) {
+      setValue(previousQuestion.id, /^day_1_opening_sessions$/i.test(previousQuestion.id) ? [] : '');
+    }
+  }
   for (const nextQuestion of nextQuestions) {
     const signature = questionValueSignature(nextQuestion);
-    if (!signature) continue;
-    const previousQuestion = previousQuestions.find(question => question.id !== nextQuestion.id
-      && questionValueSignature(question) === signature);
+    const previousQuestion = previousQuestions.find(question => question.id === nextQuestion.id)
+      || (signature ? previousQuestions.find(question => questionValueSignature(question) === signature) : undefined);
     if (!previousQuestion) continue;
     const previousValue = getValue(previousQuestion.id);
-    if (previousValue !== undefined) setValue(nextQuestion.id, previousValue);
+    if (previousValue === undefined) continue;
+    if (sessionQuestion(nextQuestion)) {
+      const allowed = new Set(questionOptionValues(nextQuestion));
+      if (Array.isArray(previousValue)) {
+        const retained = previousValue.filter(value => allowed.has(normalizedSessionOption(value)));
+        setValue(nextQuestion.id, retained);
+      } else if (allowed.has(normalizedSessionOption(previousValue))) {
+        setValue(nextQuestion.id, previousValue);
+      } else {
+        setValue(nextQuestion.id, '');
+      }
+      continue;
+    }
+    if (signature) setValue(nextQuestion.id, previousValue);
   }
 }
 
