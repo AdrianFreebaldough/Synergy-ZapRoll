@@ -4,7 +4,7 @@ import { config } from '../config/index.js';
 import { resolveAttendanceForm } from '../services/attendanceTemplateService.js';
 import { findExistingStudentCheckIn } from '../services/attendanceCheckInService.js';
 import { findEventParticipantDuplicate, isParticipantNameField, normalizeParticipantName, normalizeParticipantNameFields, normalizeParticipantStudentNumber, saveEventParticipant } from '../services/participantRegistrationService.js';
-import { ensureSelectedSessionRegistration } from '../services/sessionRegistrationService.js';
+import { ensureSelectedSessionRegistration, findRegisteredStudentNumber } from '../services/sessionRegistrationService.js';
 import { resolveEvaluationTemplate } from '../services/evaluationTemplateService.js';
 import { sendParticipantRegistrationConfirmation } from '../services/registrationEmailService.js';
 import { attendanceSupabase } from '../supabase/attendanceClient.js';
@@ -16,6 +16,23 @@ const OTP_COOLDOWN_MS = 60 * 1000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CCS_SUMMIT_EVENT_ID = 'dd191aad-6220-4683-96e0-c82e051acb9c';
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function safeAttendanceErrorMessage(value: unknown): string {
+  return String(value || 'No database message provided.')
+    .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, '[email]')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f-]{27,}\b/gi, '[id]')
+    .replace(/\b(?=[A-Z0-9-]*\d)[A-Z0-9]{1,4}-[A-Z0-9-]{2,12}\b/gi, '[student number]')
+    .replace(/[\r\n\t]+/g, ' ').slice(0, 240);
+}
+
+function attendanceRpcPublicMessage(error: { code?: string; message?: string }): string {
+  if (error.code === 'PT409' && /already checked|duplicate/i.test(error.message || '')) return 'You have already checked in to this session.';
+  if (error.code === 'PT404') return 'No registration with this identity was found for this event or session. Please ask the check-in desk to verify your registration.';
+  if (error.code === 'PT410') return 'Check-in is closed for this session.';
+  if (error.code === 'PT400') return 'The submitted check-in details are invalid. Review the form and try again.';
+  if (error.code === 'PT409') return 'This session has reached its check-in capacity. Please ask the check-in desk for assistance.';
+  return 'The attendance service could not complete the check-in. Please try again or ask the check-in desk for assistance.';
+}
 
 interface VerificationSession {
   eventId: string;
@@ -1511,11 +1528,13 @@ export const submitAttendanceCheckIn = async (req: Request, res: Response) => {
       const studentNumber = answerStudentNumber;
       if (!studentNumber) return res.status(400).json({ message: 'Student number is required.', fields: { student_number: 'Enter your student number.' } });
       if (isStudentCheckInRateLimited(req, sessionId)) return res.status(429).json({ message: 'Too many student-number attempts. Please wait before trying again.' });
-      const pData: Record<string, unknown> = { student_number: String(studentNumber) };
+      const storedStudentNumber = await findRegisteredStudentNumber(eventId, studentNumber);
+      if (!storedStudentNumber) return res.status(404).json({ message: 'No registration with this student number was found for this event. Check the number or ask the check-in desk for assistance.' });
+      const pData: Record<string, unknown> = { student_number: storedStudentNumber };
       if (Object.keys(rpcAnswers).length) pData.answers = rpcAnswers;
       const rpcName = eventId === 'dd191aad-6220-4683-96e0-c82e051acb9c' ? 'submit_summit_session_attendance' : 'submit_scheduled_student_attendance';
       if (rpcName === 'submit_summit_session_attendance') {
-        await ensureSelectedSessionRegistration({ eventId, sessionId, identity: { kind: 'student_number', value: studentNumber } });
+        await ensureSelectedSessionRegistration({ eventId, sessionId, identity: { kind: 'student_number', value: storedStudentNumber } });
       }
       const { data, error } = await attendanceSupabase.rpc(rpcName, { p_event: eventId, p_session: sessionId, p_data: pData });
       if (error) {
@@ -1530,9 +1549,16 @@ export const submitAttendanceCheckIn = async (req: Request, res: Response) => {
             // Preserve the RPC's roster error when the diagnostic lookup is unavailable.
           }
         }
+        console.warn('Student attendance RPC rejected the submission.', { operation: rpcName, code: error.code || 'unknown', message: safeAttendanceErrorMessage(error.message) });
         const status = /^PT400$/.test(error.code || '') ? 400 : /^PT404$/.test(error.code || '') ? 404 : /^PT409$/.test(error.code || '') ? 409 : /^PT410$/.test(error.code || '') ? 410 : 503;
-        return res.status(status).json({ message: error.code === 'PT409' && /already checked|duplicate/i.test(error.message)
-          ? 'You have already checked in to this session.' : error.message || 'Unable to save attendance.' });
+        const message = error.code === 'PT409' && /already checked|duplicate/i.test(error.message)
+          ? 'You have already checked in to this session.'
+          : error.code === 'PT404' ? 'Your registration was found, but it is not listed for this session. Please ask the check-in desk to verify your session selection.'
+          : error.code === 'PT410' ? 'Check-in is closed for this session.'
+          : error.code === 'PT400' ? 'The submitted check-in details are invalid. Review the form and try again.'
+          : error.code === 'PT409' ? 'This session has reached its check-in capacity. Please ask the check-in desk for assistance.'
+          : 'The attendance service could not complete the check-in. Please try again or ask the check-in desk for assistance.';
+        return res.status(status).json({ message });
       }
       const result: any = Array.isArray(data) ? data[0] : data;
       return res.status(result?.created === false ? 200 : 201).json({ message: 'Attendance recorded successfully.', data: {
@@ -1555,9 +1581,9 @@ export const submitAttendanceCheckIn = async (req: Request, res: Response) => {
         : { p_event: eventId, p_session: sessionId, p_data: pData };
       const { data, error } = await attendanceSupabase.rpc(rpcName, args as any);
       if (error) {
+        console.warn('Attendance RPC rejected the submission.', { operation: rpcName, code: error.code || 'unknown', message: safeAttendanceErrorMessage(error.message) });
         const status = /^PT400$/.test(error.code || '') ? 400 : /^PT404$/.test(error.code || '') ? 404 : /^PT409$/.test(error.code || '') ? 409 : /^PT410$/.test(error.code || '') ? 410 : 503;
-        return res.status(status).json({ message: error.code === 'PT409' && /already checked|duplicate/i.test(error.message)
-          ? 'You have already checked in to this session.' : error.message || 'Unable to save attendance.' });
+        return res.status(status).json({ message: attendanceRpcPublicMessage(error) });
       }
       const result: any = Array.isArray(data) ? data[0] : data;
       return res.status(result?.created === false ? 200 : 201).json({ message: 'Attendance recorded successfully.', data: {
@@ -1571,6 +1597,7 @@ export const submitAttendanceCheckIn = async (req: Request, res: Response) => {
     console.error('Attendance database submission failed:', {
       operation: (error as any)?.operation || 'attendance RPC submission',
       code: (error as any)?.code || 'unknown',
+      message: safeAttendanceErrorMessage((error as any)?.message),
     });
     return res.status(503).json({ message: 'Unable to save attendance to the database. Please try again.' });
   }

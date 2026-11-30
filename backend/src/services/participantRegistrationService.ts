@@ -12,7 +12,7 @@ export interface ParticipantRegistrationInput {
   capacity?: number | null;
 }
 
-export const normalizeParticipantStudentNumber = (value: unknown) => String(value ?? '').trim().toUpperCase().replace(/[\s-]+/g, '');
+export const normalizeParticipantStudentNumber = (value: unknown) => String(value ?? '').trim().normalize('NFKC').toUpperCase().replace(/[^A-Z0-9]/g, '');
 export const normalizeParticipantName = (value: unknown) => String(value ?? '').trim().replace(/\s+/g, ' ').toUpperCase();
 
 export const isParticipantNameField = (field: unknown) => {
@@ -89,6 +89,7 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
   }
 
   const fullName = normalizeParticipantName(input.fullName);
+  const email = String(input.email || '').trim().toLowerCase();
   const metadata = normalizeParticipantNameFields(input.metadata) as Record<string, unknown>;
   const { data: role, error: roleError } = await runDatabaseQuery('participant role lookup', attendanceSupabase.from('event_roles')
     .select('id,name').eq('id', input.roleId).eq('event_id', input.eventId).maybeSingle());
@@ -96,14 +97,15 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
   if (!role) throw Object.assign(new Error('The selected participant category is not configured for this event.'), { status: 400, operation: 'participant role lookup' });
   const isStudent = /student/i.test(String(role?.name || ''));
   const studentNumber = String(metadata.student_number ?? '').trim();
-  const duplicate = await findEventParticipantDuplicate({
-    eventId: input.eventId,
-    ...(isStudent && studentNumber ? { studentNumber } : { email: input.email }),
-  });
+  const studentDuplicate = isStudent && studentNumber
+    ? await findEventParticipantDuplicate({ eventId: input.eventId, studentNumber })
+    : { exists: false as const };
+  const emailDuplicate = await findEventParticipantDuplicate({ eventId: input.eventId, email });
+  const duplicate = studentDuplicate.exists ? studentDuplicate : emailDuplicate;
   if (duplicate.exists) {
     throw Object.assign(new Error(duplicate.matchedBy === 'student_number'
       ? 'This student ID is already registered for this event.'
-      : 'This email is already registered for this event.'), { status: 409 });
+      : 'This email address is already registered. Please use a different email address or contact the organizers for assistance.'), { status: 409 });
   }
 
   const { data: existing, error: lookupError } = await runDatabaseQuery('existing participant lookup', attendanceSupabase
@@ -111,7 +113,7 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
     .select('id, metadata')
     .eq('event_id', input.eventId)
     .eq('role_id', input.roleId)
-    .ilike('email', input.email.trim())
+    .ilike('email', email)
     .limit(1)
     .maybeSingle());
 
@@ -131,7 +133,7 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
   const row = {
     event_id: input.eventId,
     role_id: input.roleId,
-    email: input.email || null,
+    email: email || null,
     full_name: fullName || null,
     // This service only creates pre-registrations. Walk-ins are saved through
     // their own atomic flow, so never let a stale deployment env value violate
@@ -148,9 +150,10 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
       .select('id')
       .single();
     if (error?.code === '23505') {
-      throw Object.assign(new Error(isStudent
-        ? 'This student ID is already registered for this event.'
-        : 'This email is already registered for this event.'), { status: 409 });
+      const emailConflict = /email/i.test(String((error as any).constraint || error.message || ''));
+      throw Object.assign(new Error(emailConflict
+        ? 'This email address is already registered. Please use a different email address or contact the organizers for assistance.'
+        : 'This student ID is already registered for this event.'), { status: 409 });
     }
     if (error) throw error;
     return { id: String(data.id), created: false };
@@ -174,9 +177,10 @@ export async function saveEventParticipant(input: ParticipantRegistrationInput) 
     .select('id')
     .single());
   if (error?.code === '23505') {
-    throw Object.assign(new Error(isStudent
-      ? 'This student ID is already registered for this event.'
-      : 'This email is already registered for this event.'), { status: 409 });
+    const emailConflict = /email/i.test(String((error as any).constraint || error.message || ''));
+    throw Object.assign(new Error(emailConflict
+      ? 'This email address is already registered. Please use a different email address or contact the organizers for assistance.'
+      : isStudent ? 'This student ID is already registered for this event.' : 'This email address is already registered for this event.'), { status: 409 });
   }
   if (error) throw error;
   return { id: String(data.id), created: true };

@@ -2,7 +2,25 @@ import { attendanceSupabase } from '../supabase/attendanceClient.js';
 
 type Identity = { kind: 'email'; value: string } | { kind: 'student_number'; value: string };
 
-const normalizeStudentNumber = (value: unknown) => String(value ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+const normalizeStudentNumber = (value: unknown) => String(value ?? '').trim().normalize('NFKC').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+/** Return the exact persisted spelling for an identity accepted by our local normalization. */
+export async function findRegisteredStudentNumber(eventId: string, submitted: string): Promise<string | null> {
+  const target = normalizeStudentNumber(submitted);
+  if (!target) return null;
+  for (let offset = 0; ; offset += 1000) {
+    const { data, error } = await attendanceSupabase.from('event_participants')
+      .select('metadata').eq('event_id', eventId)
+      .not('metadata->>student_number', 'is', 'null').range(offset, offset + 999);
+    if (error) throw Object.assign(new Error(error.message), { ...error, operation: 'find registered student number' });
+    const rows = data || [];
+    const matching = rows.map((row: any) => String(row.metadata?.student_number ?? '').trim())
+      .filter(value => normalizeStudentNumber(value) === target);
+    if (matching.length > 1) return null;
+    if (matching.length === 1) return matching[0];
+    if (rows.length < 1000) return null;
+  }
+}
 
 function selectedSessionIds(metadataValue: unknown): Set<string> {
   const metadata = metadataValue && typeof metadataValue === 'object' && !Array.isArray(metadataValue)

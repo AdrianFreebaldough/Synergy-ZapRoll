@@ -11,7 +11,7 @@ import { clearCheckInReceipt, readCheckInReceipt, storeCheckInReceipt } from '..
 
 type AnyRecord = Record<string, any>;
 type WalkInValues = { session_id: string; full_name: string; email: string; role_id: string; category: string; metadata: Record<string, unknown>; [key: string]: any };
-type Receipt = { sessionId: string; id: string; time: string; created: boolean; title?: string; name?: string };
+type Receipt = { sessionId: string; id: string; time: string; created: boolean; title?: string; name?: string; studentNumber?: string };
 const SUMMIT_ID = 'dd191aad-6220-4683-96e0-c82e051acb9c';
 const SUMMIT_CATEGORIES = [
   { label: 'Information Technology Student', program: 'Information Technology', student: true },
@@ -26,7 +26,7 @@ function readReceipt(sessionId: string): Receipt | null {
   try {
     const value = readCheckInReceipt(sessionId);
     if (!value?.checkin_id || !Number.isFinite(Date.parse(String(value.checked_in_at || '')))) return null;
-    return { sessionId, id: String(value.checkin_id), time: String(value.checked_in_at), created: false, title: String(value.session_title || '') || undefined, name: String(value.participant_name || '') || undefined };
+    return { sessionId, id: String(value.checkin_id), time: String(value.checked_in_at), created: false, title: String(value.session_title || '') || undefined, name: String(value.participant_name || '') || undefined, studentNumber: String(value.student_number || '') || undefined };
   } catch { return null; }
 }
 function fieldDefinitions(value: unknown): Array<{ id: string; required: boolean; options: Array<{ value: string; label: string }> }> {
@@ -150,13 +150,15 @@ const PublicWalkInPage: React.FC = () => {
     if (!session || !resolvedRole) { setPageError('Choose an available session and participant category.'); return; }
     const metadata: Record<string, unknown> = normalizeParticipantNameAnswers({ ...(values.metadata || {}) });
     for (const [key, value] of Object.entries(metadata)) if (isEmptyFormAnswer(value)) delete metadata[key];
+    const allValues = methods.getValues() as AnyRecord;
+    const studentNumberEntry = Object.entries({ ...allValues, ...metadata }).find(([key]) => /student[ _-]*(number|no|id)|studentnumber/i.test(key));
+    const studentNumber = String(studentNumberEntry?.[1] ?? '').trim();
     if (summit) {
       metadata.participant_category = category?.label;
       if (category?.student) metadata.student_program = category.program;
       if (category?.label === 'Other') metadata.participant_category_other = String(metadata.participant_category_other || '').trim();
     }
     try {
-      const allValues = methods.getValues() as AnyRecord;
       const questions = (sessionForm?.pages || []).flatMap((page: AnyRecord) => page.questions || []);
       const visibleQuestions = questions.filter((question: AnyRecord) => {
         const condition = question.showIf ?? question.show_if;
@@ -178,9 +180,9 @@ const PublicWalkInPage: React.FC = () => {
         ...(Object.keys(answers).length ? { answers } : {}),
       });
       const data = result.body?.data;
-      const saved: Receipt = { sessionId: values.session_id, id: String(data?.checkin_id || ''), time: String(data?.checked_in_at || ''), created: data?.created === true, title: session.title, name: normalizeParticipantName(values.full_name) };
+      const saved: Receipt = { sessionId: values.session_id, id: String(data?.checkin_id || ''), time: String(data?.checked_in_at || ''), created: data?.created === true, title: session.title, name: normalizeParticipantName(values.full_name), studentNumber: studentNumber || undefined };
       if (!saved.id || !Number.isFinite(Date.parse(saved.time))) throw new Error('The check-in response did not include a valid receipt.');
-      try { storeCheckInReceipt(saved.sessionId, { checkin_id: saved.id, checked_in_at: saved.time, participant_name: saved.name, session_title: saved.title }); } catch { /* Keep the receipt visible in memory. */ }
+      try { storeCheckInReceipt(saved.sessionId, { checkin_id: saved.id, checked_in_at: saved.time, participant_name: saved.name, session_title: saved.title, student_number: saved.studentNumber }); } catch { /* Keep the receipt visible in memory. */ }
       setReceipt(saved);
     } catch (error: any) {
       const body = error.response?.data || {};
@@ -199,7 +201,7 @@ const PublicWalkInPage: React.FC = () => {
   if (status === 'closed') return <PublicStatusCard title="Walk-In Check-In is Closed" description="Walk-in registration is not currently available for this event. Please contact the event organizers for assistance." tone="warning" statusLabel="Closed" />;
   if (status === 'error') return <PublicStatusCard title="Walk-In Form Unavailable" description={pageError || 'We could not load this form. Please verify the link or contact the event organizers.'} tone="error" statusLabel="Unavailable" actionLabel="Try Again" onAction={() => window.location.reload()} />;
   if (receipt && receipt.sessionId === selectedSessionId) return <PublicStatusCard title={receipt.created ? 'Check-in Confirmed' : 'Already Checked In'} description={receipt.created ? 'Your attendance has been recorded for this session.' : 'Your original attendance record is saved for this session.'} tone="success" statusLabel="Attendance Recorded" actionLabel="Check In Another Participant" onAction={() => { clearCheckInReceipt(receipt.sessionId); setReceipt(null); methods.reset({ session_id: selectedSessionId, metadata: {} }); }}>
-    <p>{receipt.title || 'Selected session'}</p>{receipt.name && <p>{receipt.name}</p>}<p className="mt-2 text-xs text-app-text-muted">Checked in {new Date(receipt.time).toLocaleString()}</p>
+    <p>{receipt.title || 'Selected session'}</p>{receipt.name && <p>{receipt.name}</p>}{receipt.studentNumber && <p className="mt-1 text-sm text-app-text-secondary">Student No.: {receipt.studentNumber}</p>}<p className="mt-2 text-xs text-app-text-muted">Checked in {new Date(receipt.time).toLocaleString()}</p><p className="mt-4 border-t border-white/10 pt-4 text-sm text-app-text-secondary">{receipt.studentNumber ? 'Please take a screenshot of this confirmation page and keep your student number handy for your records.' : 'Please take a screenshot of this confirmation page for your records.'}</p>
   </PublicStatusCard>;
 
   return <main className="glass-card mx-auto max-w-3xl p-5 md:p-8">
