@@ -277,10 +277,11 @@ const PublicPreRegistrationPage: React.FC = () => {
         setSubmissionFields(body.fields || body.errors || {});
         setSubmissionError('Review the highlighted answers and try again.');
       } else if (statusCode === 409) {
-        const duplicate = /already registered|already exists/i.test(String(body.reason || body.message || ''));
+        const backendMessage = String(body.reason || body.message || '');
+        const duplicate = /already registered|already exists/i.test(backendMessage);
         setSubmissionErrorKind(duplicate ? 'duplicate' : 'capacity');
         setSubmissionError(duplicate
-          ? 'This participant is already registered for this event. Contact the event organizers if you need help.'
+          ? backendMessage || 'This participant is already registered for this event. Contact the event organizers if you need help.'
           : 'This participant category or a selected session has reached capacity. Please review your choices or contact the event organizers.');
       } else if (statusCode === 401 || statusCode === 503) setSubmissionError('The registration service is temporarily unavailable. Please try again shortly or contact the event organizers.');
       else setSubmissionError('We could not submit your registration. Please try again or contact the event organizers.');

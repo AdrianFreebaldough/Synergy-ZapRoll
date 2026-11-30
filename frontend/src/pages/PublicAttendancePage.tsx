@@ -37,7 +37,7 @@ const duplicatesPageInstructions = (question: AttendanceQuestion, page: { descri
   return Boolean(String(question.label || '').trim()) && !showAttendanceHeading(question.label, sessionTitle, templateTitle);
 };
 
-type CheckInReceipt = { sessionId: string; id: string; time: string; created: boolean; restored: boolean; participantName?: string; sessionTitle?: string };
+type CheckInReceipt = { sessionId: string; id: string; time: string; created: boolean; restored: boolean; participantName?: string; sessionTitle?: string; studentNumber?: string };
 
 const loadReceipt = (sessionId: string): CheckInReceipt | null => {
   if (!sessionId || typeof window === 'undefined') return null;
@@ -50,7 +50,7 @@ const loadReceipt = (sessionId: string): CheckInReceipt | null => {
       clearCheckInReceipt(sessionId);
       return null;
     }
-    return { sessionId, id, time, created: false, restored: true, participantName: String(stored?.participant_name || '') || undefined, sessionTitle: String(stored?.session_title || '') || undefined };
+    return { sessionId, id, time, created: false, restored: true, participantName: String(stored?.participant_name || '') || undefined, sessionTitle: String(stored?.session_title || '') || undefined, studentNumber: String(stored?.student_number || '') || undefined };
   } catch {
     return null;
   }
@@ -123,27 +123,32 @@ const PublicAttendancePage: React.FC = () => {
         answers,
       });
       const data = result.body?.data;
-      const savedReceipt: CheckInReceipt = { sessionId: form.sessionId, id: String(data?.checkin_id || ''), time: String(data?.checked_in_at || ''), created: data?.created === true, restored: false, participantName: data?.participant?.full_name, sessionTitle: data?.session?.title || form.sessionTitle || form.title };
+      const savedReceipt: CheckInReceipt = { sessionId: form.sessionId, id: String(data?.checkin_id || ''), time: String(data?.checked_in_at || ''), created: data?.created === true, restored: false, participantName: data?.participant?.full_name, sessionTitle: data?.session?.title || form.sessionTitle || form.title, studentNumber: studentNumber || undefined };
       if (!savedReceipt.id || !Number.isFinite(Date.parse(savedReceipt.time))) throw new Error('The check-in response did not include a valid receipt.');
-      try { storeCheckInReceipt(form.sessionId, { checkin_id: savedReceipt.id, checked_in_at: savedReceipt.time, participant_name: savedReceipt.participantName, session_title: savedReceipt.sessionTitle }); } catch { /* The in-memory receipt remains available. */ }
+      try { storeCheckInReceipt(form.sessionId, { checkin_id: savedReceipt.id, checked_in_at: savedReceipt.time, participant_name: savedReceipt.participantName, session_title: savedReceipt.sessionTitle, student_number: savedReceipt.studentNumber }); } catch { /* The in-memory receipt remains available. */ }
       setReceipt(savedReceipt);
     } catch (error: any) {
       const statusCode = error.response?.status;
       const body = error.response?.data || {};
       if (statusCode === 410) setStatus('closed');
       else if (statusCode === 400) { setFieldErrors(body.fields || body.errors || {}); setPageError('Review the highlighted answers and try again.'); }
-      else if (statusCode === 404) { setPageErrorKind('link'); setPageError('This attendance link or session is unavailable. Check that you opened the correct link or contact the event organizers.'); }
+      else if (statusCode === 404) {
+        const message = String(body.message || '');
+        if (/link|form|session is unavailable/i.test(message)) { setPageErrorKind('link'); setPageError(message || 'This attendance link or session is unavailable. Check that you opened the correct link or contact the event organizers.'); }
+        else setPageError(message || 'No registration with this student number was found for this event or session. Check the number or ask the check-in desk to verify your registration.');
+      }
       else if (statusCode === 409) {
         const duplicate = body.data;
         const originalTime = String(duplicate?.checked_in_at || '');
         if (duplicate?.created === false && duplicate?.checkin_id && Number.isFinite(Date.parse(originalTime))) {
-          const savedReceipt: CheckInReceipt = { sessionId: form.sessionId, id: String(duplicate.checkin_id), time: originalTime, created: false, restored: false, participantName: duplicate.participant?.full_name, sessionTitle: duplicate.session?.title || form.sessionTitle || form.title };
-          try { storeCheckInReceipt(form.sessionId, { checkin_id: savedReceipt.id, checked_in_at: savedReceipt.time, participant_name: savedReceipt.participantName, session_title: savedReceipt.sessionTitle }); } catch { /* Keep the in-memory receipt visible. */ }
+          const savedReceipt: CheckInReceipt = { sessionId: form.sessionId, id: String(duplicate.checkin_id), time: originalTime, created: false, restored: false, participantName: duplicate.participant?.full_name, sessionTitle: duplicate.session?.title || form.sessionTitle || form.title, studentNumber: studentNumber || undefined };
+          try { storeCheckInReceipt(form.sessionId, { checkin_id: savedReceipt.id, checked_in_at: savedReceipt.time, participant_name: savedReceipt.participantName, session_title: savedReceipt.sessionTitle, student_number: savedReceipt.studentNumber }); } catch { /* Keep the in-memory receipt visible. */ }
           setReceipt(savedReceipt);
         } else if (/full|capacity/i.test(String(body.message || body.reason || ''))) { setPageErrorKind('capacity'); setPageError('This session has reached its check-in capacity. Please ask the event check-in desk for assistance.'); }
-        else setPageError('We could not confirm this check-in. Please review your details or ask the event check-in desk for assistance.');
+        else setPageError(String(body.message || 'We could not confirm this check-in. Please review your details or ask the event check-in desk for assistance.'));
       }
-      else if (statusCode === 401 || statusCode === 503) setPageError('The attendance service is temporarily unavailable. Please try again shortly or ask the check-in desk for assistance.');
+      else if (statusCode === 429) setPageError(String(body.message || 'Too many attempts. Please wait a few minutes before trying again.'));
+      else if (statusCode === 401 || statusCode === 503) setPageError(String(body.message || 'The attendance service is temporarily unavailable. Please try again shortly or ask the check-in desk for assistance.'));
       else setPageError('We could not submit your check-in. Please try again or ask the check-in desk for assistance.');
     } finally {
       submissionLock.current = false;
@@ -151,7 +156,7 @@ const PublicAttendancePage: React.FC = () => {
   };
 
   if (receipt?.sessionId === sessionId) return <PublicStatusCard title={receipt.created ? 'Check-in Confirmed' : 'Already Checked In'} description={receipt.created ? 'Your attendance has been recorded for this session.' : 'Your original attendance record is saved for this session.'} tone="success" statusLabel="Attendance Recorded" actionLabel="Check In Another Participant" onAction={() => { clearCheckInReceipt(sessionId); setReceipt(null); setPageError(''); }}>
-    {receipt.sessionTitle && <p>{receipt.sessionTitle}</p>}{receipt.participantName && <p>{receipt.participantName}</p>}<p className="mt-2 text-xs text-app-text-muted">Check-in reference: {receipt.id}</p><p className="mt-1 text-xs text-app-text-muted">Checked in {new Date(receipt.time).toLocaleString()}</p>
+    {receipt.sessionTitle && <p>{receipt.sessionTitle}</p>}{receipt.participantName && <p>{receipt.participantName}</p>}{receipt.studentNumber && <p className="mt-1 text-sm text-app-text-secondary">Student No.: {receipt.studentNumber}</p>}<p className="mt-2 text-xs text-app-text-muted">Checked in {new Date(receipt.time).toLocaleString()}</p><p className="mt-4 border-t border-white/10 pt-4 text-sm text-app-text-secondary">{receipt.studentNumber ? 'Please take a screenshot of this confirmation page and keep your student number handy for your records.' : 'Please take a screenshot of this confirmation page for your records.'}</p>
   </PublicStatusCard>;
   if (status === 'loading') return <PublicStatusCard title="Loading Attendance Form" description="Please wait while we load the current session details." tone="neutral" statusLabel="Loading" />;
   if (status === 'closed') return <PublicStatusCard title="Session Check-In is Closed" description="Check-in is not currently available for this session. Please contact the event check-in desk for assistance." tone="warning" statusLabel="Closed" actionLabel="Refresh Status" onAction={() => window.location.reload()} />;
