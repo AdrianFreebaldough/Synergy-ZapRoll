@@ -88,10 +88,12 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
     const long = ['long_text', 'paragraph'].includes(type) || (type === 'text' && ['long', 'paragraph'].includes(String(question.subtype || '').toLowerCase()));
     const inputType = isEmail ? 'email' : 'text';
     const registration = register(question.id, rules);
-    return <label className="block space-y-2 text-sm font-semibold text-white">{label}{question.required && ' *'}{question.description && <span className="block whitespace-pre-wrap text-xs font-normal text-app-text-secondary">{question.description}</span>}{long ? <textarea aria-invalid={Boolean(fieldError)} maxLength={Number.isFinite(maxLength) && maxLength > 0 ? maxLength : undefined} className="w-full glass-input px-3.5 py-2.5 text-sm min-h-[90px]" {...registration} /> : <input type={inputType} inputMode={isPhone ? 'numeric' : isStudentNumber ? 'text' : type === 'number' ? 'decimal' : undefined} maxLength={isPhone ? 11 : Number.isFinite(maxLength) && maxLength > 0 ? maxLength : undefined} aria-invalid={Boolean(fieldError)} className="w-full glass-input px-3.5 py-2.5 text-sm" {...registration} onChange={event => {
+    return <label className="block space-y-2 text-sm font-semibold text-white">{label}{question.required && ' *'}{question.description && <span className="block whitespace-pre-wrap text-xs font-normal text-app-text-secondary">{question.description}</span>}{long ? <textarea aria-invalid={Boolean(fieldError)} maxLength={Number.isFinite(maxLength) && maxLength > 0 ? maxLength : undefined} className="w-full glass-input px-3.5 py-2.5 text-sm min-h-[90px]" {...registration} /> : <input type={inputType} inputMode={isPhone ? 'numeric' : isStudentNumber ? 'text' : type === 'number' ? 'decimal' : undefined} maxLength={isPhone ? 11 : isStudentNumber ? 7 : Number.isFinite(maxLength) && maxLength > 0 ? maxLength : undefined} aria-invalid={Boolean(fieldError)} className="w-full glass-input px-3.5 py-2.5 text-sm" {...registration} onChange={event => {
       if (isPhone) {
         const digits = event.currentTarget.value.replace(/\D/g, '').slice(0, 11);
         event.currentTarget.value = digits;
+      } else if (isStudentNumber) {
+        event.currentTarget.value = event.currentTarget.value.slice(0, 7);
       }
       void registration.onChange(event);
     }} />}{fieldError && <span role="alert" className="block text-xs font-normal text-app-danger">{fieldError}</span>}</label>;
