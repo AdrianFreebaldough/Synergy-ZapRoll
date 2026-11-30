@@ -12,6 +12,8 @@ export type EvalQuestionType =
   | 'rating'
   | 'likert'
   | 'text'
+  | 'textarea'
+  | 'signature'
   | 'short_text'
   | 'paragraph'
   | 'radio'
@@ -75,13 +77,12 @@ export interface EvaluationTemplate {
   eventName?: string;
   sessionId?: string;
   sessionTitle?: string;
+  venueName?: string;
   title?: string;
   description?: string;
   pages: EvalPage[];
   questions?: EvalPage[];
   respondentRoles?: Array<string | { id?: string; value?: string; name?: string; label?: string }>;
-  is_active?: boolean;
-  open?: boolean;
   /** DB column: 'am-eval' | 'pm-eval' — identifies which session this template belongs to */
   session_type?: 'am-eval' | 'pm-eval';
   created_at?: string;
