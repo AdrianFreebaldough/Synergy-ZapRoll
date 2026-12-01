@@ -8,9 +8,10 @@ import PublicWalkInPage from './PublicWalkInPage';
 /** Dispatches the shared event URL by form type while leaving existing flows intact. */
 const EventFormRoute: React.FC = () => {
   const [searchParams] = useSearchParams();
-  const type = searchParams.get('type');
+  const requestedType = searchParams.get('type') || '';
+  const type = requestedType.trim().toLowerCase().replace(/[_\s]/g, '-');
   if (type === 'evaluation') return <EvaluationPage />;
-  if (type === 'walk-in') return <PublicWalkInPage />;
+  if (['walk-in', 'walkin'].includes(type)) return <PublicWalkInPage />;
   if (type === 'attendance' || type === 'student-checkin') return <PublicAttendancePage />;
   return <PublicFormPage />;
 };

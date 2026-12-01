@@ -457,6 +457,152 @@ async function loadDatabaseRegistrationTemplate(pathId: string) {
   }
 }
 
+function normalizeWalkInQuestionList(items: any[], pageIndex: number, inheritedShowIf?: any, inheritedRequired = false): any[] {
+  const combineConditions = (parent: any, own: any) => {
+    const conditions = [parent, own].filter(Boolean).flatMap(condition => Array.isArray(condition?.all) ? condition.all : [condition]);
+    return conditions.length > 1 ? { all: conditions } : conditions[0];
+  };
+  const normalizeCondition = (condition: any): any => {
+    if (!condition || typeof condition !== 'object') return condition;
+    if (Array.isArray(condition.all)) return { ...condition, all: condition.all.map(normalizeCondition) };
+    if (Array.isArray(condition.any)) return { ...condition, any: condition.any.map(normalizeCondition) };
+    const id = String(condition.questionId ?? condition.question_id ?? '').replace(/^metadata\./, '');
+    return { ...condition, questionId: id };
+  };
+  return (items || []).flatMap((item: any, index: number) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+    const showIf = normalizeCondition(combineConditions(inheritedShowIf, item.showIf ?? item.show_if));
+    const children = Array.isArray(item.questions) ? item.questions : Array.isArray(item.sections) ? item.sections : null;
+    const required = item.required ?? item.is_required ?? item.isRequired ?? inheritedRequired;
+    if (children) {
+      const heading = item.title || item.description ? [{
+        id: String(item.id ?? `walkin_group_${pageIndex}_${index}`).replace(/^metadata\./, ''),
+        type: 'header', label: item.title ?? '', description: item.description ?? item.subtitle,
+        required: false, ...(showIf ? { showIf } : {}),
+      }] : [];
+      return [...heading, ...normalizeWalkInQuestionList(children, pageIndex, showIf, required)];
+    }
+    return [{
+      ...item,
+      id: String(item.id ?? item.field ?? item.key ?? item.name ?? `walkin_${pageIndex}_${index}`).replace(/^metadata\./, ''),
+      label: item.label ?? item.title ?? item.header ?? item.prompt ?? '',
+      type: item.type ?? item.question_type ?? item.questionType ?? item.input_type ?? item.field_type ?? 'text',
+      required,
+      options: item.options ?? item.choices ?? [],
+      statements: item.statements ?? item.rows ?? [],
+      hasOther: item.hasOther ?? item.has_other ?? false,
+      ...(showIf ? { showIf } : {}),
+    }];
+  });
+}
+
+function normalizeWalkInTemplate(value: unknown): any | null {
+  let parsed: any = parseJsonValue(value);
+  for (let depth = 0; depth < 4 && parsed && typeof parsed === 'object'; depth++) {
+    const nested = parsed.walkin_template ?? parsed.walkInTemplate ?? parsed.template ?? parsed.data;
+    if (!nested || nested === parsed) break;
+    parsed = parseJsonValue(nested);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  let pageSource: any[];
+  if (Array.isArray(parsed.pages)) pageSource = parsed.pages;
+  else if (Array.isArray(parsed.questions)) {
+    const grouped = parsed.questions.some((item: any) => Array.isArray(item?.questions) || Array.isArray(item?.sections));
+    pageSource = grouped ? parsed.questions : [{ id: 'walkin_page_1', title: parsed.title, description: parsed.description ?? parsed.instructions, questions: parsed.questions }];
+  } else if (Array.isArray(parsed.sections)) pageSource = parsed.sections;
+  else return null;
+  const pages = pageSource.map((page: any, index: number) => ({
+    ...page,
+    id: String(page?.id ?? page?.key ?? `walkin_page_${index + 1}`),
+    title: page?.title ?? page?.section_title ?? '',
+    description: page?.description ?? page?.instructions ?? page?.subtitle ?? '',
+    questions: normalizeWalkInQuestionList(
+      Array.isArray(page?.questions) ? page.questions : Array.isArray(page?.sections) ? page.sections : [],
+      index,
+      page?.showIf ?? page?.show_if,
+      page?.required ?? page?.is_required ?? false,
+    ),
+  }));
+  return { ...parsed, title: parsed.title ?? '', description: parsed.description ?? parsed.instructions ?? '', pages };
+}
+
+function walkInQuestionPurpose(question: any): 'full_name' | 'email' | 'role_id' | 'student_number' | '' {
+  const identity = [question?.field, question?.name, question?.key, question?.id, question?.label]
+    .filter(Boolean).join(' ').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  if (/full_name|participant_name|attendee_name/.test(identity) || /full\s+name/.test(String(question?.label || '').toLowerCase())) return 'full_name';
+  if (/email/.test(identity)) return 'email';
+  if (/student.*(number|no|id)|studentnumber/.test(identity)) return 'student_number';
+  if (/role_id|participant_category|participant_type|category/.test(identity) || /participant\s+(category|type)/i.test(String(question?.label || ''))) return 'role_id';
+  return '';
+}
+
+function normalizeRoleMatch(value: unknown) {
+  return String(value ?? '').trim().toLowerCase().normalize('NFKC').replace(/[–—−]/g, '-').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function hydrateWalkInRoleOptions(template: any, roles: any[]) {
+  const questions = (template.pages || []).flatMap((page: any) => page.questions || []);
+  for (const question of questions) {
+    if (walkInQuestionPurpose(question) !== 'role_id' || !Array.isArray(question.options)) continue;
+    question.options = question.options.map((raw: any) => {
+      const label = typeof raw === 'string' || typeof raw === 'number'
+        ? String(raw) : String(raw?.label ?? raw?.name ?? raw?.title ?? raw?.value ?? raw?.id ?? '');
+      const explicitRoleId = typeof raw === 'object' && raw ? String(raw.role_id ?? raw.roleId ?? raw.role?.id ?? '') : '';
+      let matched = roles.find((role: any) => String(role.id) === explicitRoleId || String(role.id) === String(typeof raw === 'object' && raw ? raw.value ?? '' : raw));
+      if (!matched) {
+        const optionName = normalizeRoleMatch(label);
+        const configuredRole = (Array.isArray(template.roles) ? template.roles : []).find((item: any) =>
+          normalizeRoleMatch(item?.label ?? item?.name ?? item?.title ?? item?.value) === optionName
+          || String(item?.value ?? '') === String(typeof raw === 'object' && raw ? raw.value ?? '' : raw));
+        const configuredId = String(configuredRole?.role_id ?? configuredRole?.roleId ?? configuredRole?.id ?? '');
+        matched = roles.find((role: any) => String(role.id) === configuredId);
+        if (!matched && configuredRole) {
+          const configuredName = normalizeRoleMatch(configuredRole.role_name ?? configuredRole.roleName ?? configuredRole.role);
+          matched = roles.find((role: any) => normalizeRoleMatch(role.name) === configuredName);
+        }
+        const exact = roles.filter((role: any) => normalizeRoleMatch(role.name) === optionName);
+        const containing = roles.filter((role: any) => {
+          const roleName = normalizeRoleMatch(role.name);
+          return roleName && (optionName === roleName || optionName.endsWith(` ${roleName}`));
+        });
+        const matches = exact.length ? exact : containing;
+        if (!matched && matches.length === 1) [matched] = matches;
+      }
+      if (!matched) return typeof raw === 'object' && raw ? raw : { value: label, label };
+      return { ...(typeof raw === 'object' && raw ? raw : {}), value: String(matched.id), label };
+    });
+  }
+  const roleQuestion = questions.find((question: any) => walkInQuestionPurpose(question) === 'role_id');
+  const roleConfigurations = Array.isArray(template.roles) ? template.roles : [];
+  for (const configuredRole of roleConfigurations) {
+    const roleTemplateSource = configuredRole?.walkin_template ?? configuredRole?.registration_template ?? configuredRole?.template
+      ?? (Array.isArray(configuredRole?.questions) ? configuredRole : null);
+    if (!roleTemplateSource) continue;
+    const configuredId = String(configuredRole?.role_id ?? configuredRole?.roleId ?? configuredRole?.id ?? '');
+    const configuredName = normalizeRoleMatch(configuredRole?.role_name ?? configuredRole?.roleName ?? configuredRole?.name ?? configuredRole?.label ?? configuredRole?.role);
+    const eventRole = roles.find((role: any) => String(role.id) === configuredId || normalizeRoleMatch(role.name) === configuredName);
+    if (!eventRole || !roleQuestion) continue;
+    const nestedTemplate = normalizeWalkInTemplate(roleTemplateSource);
+    if (!nestedTemplate?.pages?.length) continue;
+    const condition = { questionId: String(roleQuestion.id), equals: String(eventRole.id) };
+    for (const page of nestedTemplate.pages) {
+      const ownCondition = page.showIf ?? page.show_if;
+      const pageCondition = ownCondition ? { all: [condition, ownCondition] } : condition;
+      template.pages.push({
+        ...page,
+        id: `walkin_role_${eventRole.id}_${page.id}`,
+        questions: (page.questions || []).map((question: any) => ({
+          ...question,
+          showIf: question.showIf || question.show_if
+            ? { all: [pageCondition, question.showIf ?? question.show_if] }
+            : pageCondition,
+        })),
+      });
+    }
+  }
+  return template;
+}
+
 export const getEventWorkspaceRoleForm = async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   const roleId = String(req.params.roleId);
@@ -474,14 +620,16 @@ export const getEventWorkspaceRoleForm = async (req: Request, res: Response) => 
     }
     if (type === 'walk-in') {
       const { data: event, error: eventError } = await attendanceSupabase.from('events')
-        .select('id,name,event_mode,lifecycle,timezone,walkin_open').eq('id', roleId).maybeSingle();
+        .select('id,name,event_mode,lifecycle,timezone,walkin_open,walkin_template').eq('id', roleId).maybeSingle();
       if (eventError) throw eventError;
       if (!event || event.event_mode !== 'scheduled' || event.lifecycle === 'draft') return res.status(404).json({ message: 'This walk-in form is unavailable.' });
       if (event.lifecycle === 'archived' || event.walkin_open !== true) return res.status(410).json({ message: 'Walk-in check-in is closed.' });
+      const walkinTemplate = normalizeWalkInTemplate(event.walkin_template);
+      if (!walkinTemplate || !walkinTemplate.pages.length) return res.status(404).json({ message: 'A walk-in form has not been configured for this event.' });
       const [rolesResult, venuesResult, sessionsResult] = await Promise.all([
-        attendanceSupabase.from('event_roles').select('id,name,student_priority,registration_capacity,required_fields').eq('event_id', roleId).order('name'),
+        attendanceSupabase.from('event_roles').select('id,name,student_priority,registration_capacity').eq('event_id', roleId).order('name'),
         attendanceSupabase.from('event_venues').select('id,name,capacity,role_caps').eq('event_id', roleId).order('name'),
-        attendanceSupabase.from('event_schedule').select('id,venue_id,title,starts_at,ends_at,checkin_opens_at,attendance_open_override,capacity,role_caps,attendance_url,attendance_template,checkins:event_checkins(count)')
+        attendanceSupabase.from('event_schedule').select('id,venue_id,title,starts_at,ends_at,checkin_opens_at,attendance_open_override,capacity,role_caps,checkins:event_checkins(count)')
           .eq('event_id', roleId).order('starts_at'),
       ]);
       const lookupError = rolesResult.error || venuesResult.error || sessionsResult.error;
@@ -498,11 +646,12 @@ export const getEventWorkspaceRoleForm = async (req: Request, res: Response) => 
         const checkedIn = Number(session.checkins?.[0]?.count || 0);
         const capacity = Number(session.capacity || 0);
         const remainingSeats = capacity > 0 ? Math.max(0, capacity - checkedIn) : null;
-        return { id: session.id, title: session.title, venue: venueNames.get(String(session.venue_id)) || null, attendance_template: session.attendance_template,
+        return { id: session.id, title: session.title, venue: venueNames.get(String(session.venue_id)) || null,
           starts_at: session.starts_at, ends_at: session.ends_at, capacity, checkedIn, remainingSeats,
           full: capacity > 0 && remainingSeats === 0, role_caps: session.role_caps };
       });
-      return res.status(200).json({ data: { event, roles: rolesResult.data || [], venues, sessions } });
+      const { walkin_template: _storedTemplate, ...eventSummary } = event;
+      return res.status(200).json({ data: { event: eventSummary, walkin_template: hydrateWalkInRoleOptions(walkinTemplate, rolesResult.data || []), roles: rolesResult.data || [], venues, sessions } });
     }
     if (type === 'pre-registration') {
       const databaseForm = await loadDatabaseRegistrationTemplate(roleId);
@@ -591,19 +740,31 @@ function collectTemplateQuestionNodes(template: unknown): any[] {
     try { parsed = JSON.parse(parsed); } catch { return []; }
   }
   const questions: any[] = [];
-  const visit = (node: any): void => {
-    if (Array.isArray(node)) { node.forEach(visit); return; }
+  const combineConditions = (parent: any, own: any) => {
+    const conditions = [parent, own].filter(Boolean).flatMap(condition => Array.isArray(condition?.all) ? condition.all : [condition]);
+    return conditions.length > 1 ? { all: conditions } : conditions[0];
+  };
+  const visit = (node: any, inheritedIf?: any, inheritedRequired = false): void => {
+    if (Array.isArray(node)) { node.forEach(item => visit(item, inheritedIf, inheritedRequired)); return; }
     if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node.questions)) {
-      for (const question of node.questions) {
-        if (question && typeof question === 'object' && !Array.isArray(question.questions) && (question.id || question.field || question.name)) questions.push(question);
-        visit(question);
-      }
+    const ownIf = node.showIf ?? node.show_if;
+    const showIf = combineConditions(inheritedIf, ownIf);
+    const required = node.required ?? node.is_required ?? node.isRequired ?? inheritedRequired;
+    const children = Array.isArray(node.questions) ? node.questions : Array.isArray(node.sections) ? node.sections : null;
+    if (children) {
+      visit(children, showIf, required);
+      return;
     }
-    if (Array.isArray(node.pages)) visit(node.pages);
-    if (node.template && node.template !== node) visit(node.template);
-    if (node.data && node.data !== node) visit(node.data);
-    if (node.attendance_template && node.attendance_template !== node) visit(node.attendance_template);
+    if (node.id || node.field || node.name) questions.push({
+      ...node,
+      id: String(node.id ?? node.field ?? node.name).replace(/^metadata\./, ''),
+      required,
+      ...(showIf ? { showIf } : {}),
+    });
+    if (Array.isArray(node.pages)) visit(node.pages, showIf, required);
+    if (node.template && node.template !== node) visit(node.template, showIf, required);
+    if (node.data && node.data !== node) visit(node.data, showIf, required);
+    if (node.attendance_template && node.attendance_template !== node) visit(node.attendance_template, showIf, required);
   };
   visit(parsed);
   return questions;
@@ -634,6 +795,11 @@ function validateTemplateRequiredAnswers(answers: Record<string, unknown>, templ
     const id = String(question.id || question.field || question.name || '');
     if (!id || question.required !== true || normalized(question.type) === 'header' || !questionIsVisible(question, answers)) continue;
     const value = answers[id];
+    if (normalized(question.type) === 'privacy') {
+      const consent = normalized(value);
+      if (!(value === true || consent === 'agree' || consent === 'i agree')) errors[id] = 'Please confirm the privacy notice.';
+      continue;
+    }
     if (isEmpty(value)) {
       errors[id] = `${question.label || id} is required.`;
       continue;
@@ -649,9 +815,15 @@ function validateTemplateRequiredAnswers(answers: Record<string, unknown>, templ
 function questionIsVisible(question: any, answers: Record<string, unknown>) {
   const condition = question?.showIf ?? question?.show_if;
   if (!condition) return true;
-  const value = answers[String(condition.questionId ?? condition.question_id ?? '')];
-  const expected = condition.equals ?? condition.value;
-  return Array.isArray(value) ? value.some(item => String(item) === String(expected)) : String(value ?? '') === String(expected ?? '');
+  const matches = (item: any): boolean => {
+    if (!item) return true;
+    if (Array.isArray(item.all)) return item.all.every(matches);
+    if (Array.isArray(item.any)) return item.any.some(matches);
+    const value = answers[String(item.questionId ?? item.question_id ?? '').replace(/^metadata\./, '')];
+    const expected = item.equals ?? item.value;
+    return Array.isArray(value) ? value.some(answer => String(answer) === String(expected)) : String(value ?? '') === String(expected ?? '');
+  };
+  return matches(condition);
 }
 
 function isParticipantNameQuestion(question: any) {
@@ -1466,28 +1638,90 @@ export const submitAttendanceCheckIn = async (req: Request, res: Response) => {
   if (checkinMode && !['student-checkin', 'walk-in'].includes(checkinMode)) return res.status(400).json({ message: 'The requested check-in mode is not supported.' });
   try {
     if (checkinMode === 'walk-in') {
-      const email = String(req.body?.email || '').trim().toLowerCase();
-      const fullName = normalizeParticipantName(req.body?.full_name);
-      const roleId = String(req.body?.role_id || '');
-      const metadata = normalizeParticipantNameFields(req.body?.metadata && typeof req.body.metadata === 'object' && !Array.isArray(req.body.metadata)
-        ? req.body.metadata : {}) as Record<string, unknown>;
-      metadata.full_name = fullName;
-      const { data: scheduleTemplate, error: templateError } = await attendanceSupabase.from('event_schedule')
-        .select('attendance_template').eq('id', sessionId).eq('event_id', eventId).maybeSingle();
-      if (templateError) throw Object.assign(new Error('Unable to load the session form configuration.'), { status: 503, operation: 'walk-in session template lookup', code: templateError.code });
-      const answers = normalizeNamedAnswers(req.body?.answers, scheduleTemplate?.attendance_template);
-      const answerErrors = validateTemplateRequiredAnswers(answers, scheduleTemplate?.attendance_template);
-      if (Object.keys(answerErrors).length) return res.status(400).json({ message: 'Review the highlighted answers.', fields: answerErrors });
-      if (!EMAIL_PATTERN.test(email)) return res.status(400).json({ message: 'Enter a valid email address.', fields: { email: 'Enter a valid email address.' } });
-      if (!fullName) return res.status(400).json({ message: 'Full name is required.', fields: { full_name: 'Full name is required.' } });
-      if (!UUID_PATTERN.test(roleId)) return res.status(400).json({ message: 'Choose a valid participant category.', fields: { role_id: 'Participant category is required.' } });
-      const pData: Record<string, unknown> = { email, full_name: fullName, role_id: roleId, metadata };
-      if (Object.keys(answers).length) pData.answers = answers;
+      const { data: event, error: eventError } = await attendanceSupabase.from('events')
+        .select('id,event_mode,lifecycle,walkin_open,walkin_template').eq('id', eventId).maybeSingle();
+      if (eventError) throw Object.assign(new Error('Unable to load the event walk-in form.'), { status: 503, operation: 'walk-in template lookup', code: eventError.code });
+      if (!event || event.event_mode !== 'scheduled' || event.lifecycle === 'draft') return res.status(404).json({ message: 'This walk-in form is unavailable.' });
+      if (event.lifecycle === 'archived' || event.walkin_open !== true) return res.status(410).json({ message: 'Walk-in registration is closed for this event.' });
+      const { data: schedule, error: scheduleError } = await attendanceSupabase.from('event_schedule')
+        .select('id,attendance_open_override,checkin_opens_at,ends_at,capacity,checkins:event_checkins(count)')
+        .eq('id', sessionId).eq('event_id', eventId).maybeSingle();
+      if (scheduleError) throw Object.assign(new Error('Unable to verify the selected session.'), { status: 503, operation: 'walk-in session lookup', code: scheduleError.code });
+      if (!schedule) return res.status(404).json({ message: 'The selected session is no longer available.' });
+      const now = Date.now();
+      const opensAt = Date.parse(String(schedule.checkin_opens_at || ''));
+      const endsAt = Date.parse(String(schedule.ends_at || ''));
+      const isOpen = schedule.attendance_open_override !== null && schedule.attendance_open_override !== undefined
+        ? schedule.attendance_open_override === true
+        : Number.isFinite(opensAt) && Number.isFinite(endsAt) && now >= opensAt && now < endsAt;
+      if (!isOpen) return res.status(410).json({ message: 'Walk-in check-in is closed for this session.' });
+      const sessionCapacity = Number(schedule.capacity || 0);
+      const checkinCount = Number(schedule.checkins?.[0]?.count || 0);
+      if (sessionCapacity > 0 && checkinCount >= sessionCapacity) return res.status(409).json({ message: 'This session has reached capacity. Please select another available session.' });
+
+      const { data: roles, error: rolesError } = await attendanceSupabase.from('event_roles')
+        .select('id,name,registration_capacity').eq('event_id', eventId).order('name');
+      if (rolesError) throw Object.assign(new Error('Unable to load participant categories.'), { status: 503, operation: 'walk-in role lookup', code: rolesError.code });
+      const template = hydrateWalkInRoleOptions(normalizeWalkInTemplate(event.walkin_template), roles || []);
+      if (!template?.pages?.length) return res.status(404).json({ message: 'A walk-in form has not been configured for this event.' });
+      const answers = normalizeNamedAnswers(req.body?.answers, template);
+      const answerErrors = validateTemplateRequiredAnswers(answers, template);
+      if (Object.keys(answerErrors).length) return res.status(400).json({ message: 'Review the highlighted walk-in form answers.', fields: answerErrors });
+      const questions = template.pages.flatMap((page: any) => page.questions || []);
+      const identityQuestion = (purpose: string) => questions.find((question: any) => walkInQuestionPurpose(question) === purpose);
+      const nameQuestion = identityQuestion('full_name');
+      const emailQuestion = identityQuestion('email');
+      const roleQuestion = identityQuestion('role_id');
+      const studentNumberQuestion = identityQuestion('student_number');
+      if (!nameQuestion || !emailQuestion) return res.status(400).json({ message: 'The walk-in template must define participant name and email questions.' });
+      const fullName = normalizeParticipantName(answers[String(nameQuestion.id)]);
+      const email = String(answers[String(emailQuestion.id)] ?? '').trim().toLowerCase();
+      const studentNumber = String(studentNumberQuestion ? answers[String(studentNumberQuestion.id)] ?? '' : '').trim();
+      const selectedRole = roleQuestion ? String(answers[String(roleQuestion.id)] ?? '').trim() : '';
+      let role = (roles || []).find((item: any) => String(item.id) === selectedRole);
+      if (!role && selectedRole && roleQuestion) {
+        const selectedOption = (roleQuestion.options || []).find((option: any) =>
+          String(typeof option === 'object' ? option.value ?? option.role_id ?? '' : option) === selectedRole
+          || String(typeof option === 'object' ? option.label ?? option.name ?? '' : option) === selectedRole);
+        const optionLabel = typeof selectedOption === 'object' && selectedOption
+          ? String(selectedOption.label ?? selectedOption.name ?? selectedOption.value ?? '') : String(selectedOption ?? selectedRole);
+        const exactMatches = (roles || []).filter((item: any) => normalizeRoleMatch(item.name) === normalizeRoleMatch(optionLabel));
+        const roleMatches = exactMatches.length ? exactMatches : (roles || []).filter((item: any) => {
+          const roleName = normalizeRoleMatch(item.name);
+          const selectedLabel = normalizeRoleMatch(optionLabel);
+          return roleName && selectedLabel.endsWith(` ${roleName}`);
+        });
+        if (roleMatches.length === 1) [role] = roleMatches;
+      }
+      if (!role && !roleQuestion && (roles || []).length === 1) [role] = roles || [];
+      if (!role) return res.status(400).json({ message: 'Choose a participant category linked to an event role.', fields: roleQuestion ? { [String(roleQuestion.id)]: 'Choose a configured participant category.' } : {} });
+      if (!EMAIL_PATTERN.test(email)) return res.status(400).json({ message: 'Enter a valid email address.', fields: { [String(emailQuestion.id)]: 'Enter a valid email address.' } });
+      if (!fullName) return res.status(400).json({ message: 'Enter a participant name.', fields: { [String(nameQuestion.id)]: 'Enter a participant name.' } });
+
+      const normalizedAnswers = normalizeParticipantNameFields(answers) as Record<string, unknown>;
+      const metadata: Record<string, unknown> = { ...normalizedAnswers, full_name: fullName };
+      if (studentNumber) metadata.student_number = studentNumber;
+      const pData: Record<string, unknown> = { email, full_name: fullName, role_id: String(role.id), metadata, answers: normalizedAnswers };
       const { data, error } = await attendanceSupabase.rpc('submit_scheduled_walkin', { p_event: eventId, p_session: sessionId, p_data: pData });
       if (error) {
-        const status = /^PT400$/.test(error.code || '') ? 400 : /^PT404$/.test(error.code || '') ? 404 : /^PT409$/.test(error.code || '') ? 409 : /^PT410$/.test(error.code || '') ? 410 : 503;
-        return res.status(status).json({ message: error.code === 'PT409' && /already checked|duplicate/i.test(error.message)
-          ? 'You have already checked in to this session.' : error.message || 'Unable to save walk-in check-in.' });
+        const status = /^PT400$/.test(error.code || '') ? 400 : /^PT404$/.test(error.code || '') ? 404 : /^PT409$|^23505$/.test(error.code || '') ? 409 : /^PT410$/.test(error.code || '') ? 410 : 503;
+        const rawMessage = String(error.message || '');
+        const message = status === 409 && /student.*(registered|exist)|student number/i.test(rawMessage)
+          ? 'This student ID is already registered for this event.'
+          : status === 409 && /email/i.test(rawMessage)
+            ? 'This email address is already registered. Please use a different email address or contact the organizers for assistance.'
+            : status === 409 && /already checked|duplicate/i.test(rawMessage)
+              ? 'You have already checked in to this session.'
+              : status === 409 && /role|category/i.test(rawMessage)
+                ? 'This participant category has reached capacity.'
+                : status === 409
+                  ? 'This session has reached capacity. Please select another available session.'
+                  : error.code === 'PT410' ? 'Walk-in check-in is closed for this session.'
+                    : error.code === 'PT404' ? 'The selected session or participant category is no longer available.'
+                      : error.code === 'PT400' ? safeAttendanceErrorMessage(rawMessage)
+                        : 'The walk-in service could not complete check-in. Please try again or ask the check-in desk for assistance.';
+        console.warn('Walk-in registration RPC rejected the request.', { code: String(error.code || 'UNKNOWN'), status });
+        return res.status(status).json({ message });
       }
       const result: any = Array.isArray(data) ? data[0] : data;
       return res.status(result?.created === false ? 200 : 201).json({ message: 'Check-in confirmed!', data: {
