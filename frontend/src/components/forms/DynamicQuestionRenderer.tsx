@@ -24,6 +24,14 @@ const templatePattern = (question: AttendanceQuestion) => {
   try { return new RegExp(source); } catch { return undefined; }
 };
 
+const conditionQuestionIds = (condition: any): string[] => {
+  if (!condition || typeof condition !== 'object') return [];
+  if (Array.isArray(condition.all)) return condition.all.flatMap(conditionQuestionIds);
+  if (Array.isArray(condition.any)) return condition.any.flatMap(conditionQuestionIds);
+  const id = String(condition.questionId ?? condition.question_id ?? '');
+  return id ? [id] : [];
+};
+
 const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ question }) => {
   const { register, control, setValue, clearErrors, formState: { errors } } = useFormContext<Record<string, any>>();
   const value = useWatch({ control, name: question.id });
@@ -74,12 +82,18 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
   const fieldError = (errors as any)[question.id]?.message as string | undefined;
   const label = question.label || '';
   const showIf = (question as any).showIf ?? (question as any).show_if;
-  const conditionQuestionId = showIf ? String(showIf.questionId ?? showIf.question_id ?? '') : '';
-  const conditionValue = useWatch({ control, name: conditionQuestionId || '__no_condition_question' });
-  const conditionExpected = showIf?.equals ?? showIf?.value;
-  const conditionMet = !showIf || (Array.isArray(conditionValue)
-    ? conditionValue.some(item => String(item) === String(conditionExpected))
-    : String(conditionValue ?? '') === String(conditionExpected ?? ''));
+  const conditionIds = React.useMemo(() => conditionQuestionIds(showIf), [showIf]);
+  const watchedConditions = useWatch({ control, name: conditionIds.length ? conditionIds : ['__no_condition_question'] });
+  const matchesCondition = (condition: any): boolean => {
+    if (!condition) return true;
+    if (Array.isArray(condition.all)) return condition.all.every(matchesCondition);
+    if (Array.isArray(condition.any)) return condition.any.some(matchesCondition);
+    const index = conditionIds.indexOf(String(condition.questionId ?? condition.question_id ?? ''));
+    const actual = Array.isArray(watchedConditions) ? watchedConditions[index] : watchedConditions;
+    const expected = condition.equals ?? condition.value;
+    return Array.isArray(actual) ? actual.some(item => String(item) === String(expected)) : String(actual ?? '') === String(expected ?? '');
+  };
+  const conditionMet = matchesCondition(showIf);
   useEffect(() => {
     if (showIf && !conditionMet) {
       if (value !== undefined && value !== null && value !== '' && !(Array.isArray(value) && value.length === 0)) {
@@ -139,7 +153,9 @@ const DynamicQuestionRenderer: React.FC<{ question: AttendanceQuestion }> = ({ q
   }
 
   if (['radio', 'choice', 'multiple_choice', 'dropdown', 'select', 'checkbox'].includes(type)) {
-    const showOther = Boolean(question.hasOther && (String(value || '').toLowerCase() === 'other' || (Array.isArray(value) && value.some(item => String(item).toLowerCase() === 'other'))));
+    const selectedValues = (Array.isArray(value) ? value : [value]).map(item => String(item ?? '').toLowerCase());
+    const showOther = Boolean(question.hasOther && (selectedValues.some(item => item === 'other')
+      || options.some(option => selectedValues.includes(option.value.toLowerCase()) && ['other', 'others'].includes(option.label.toLowerCase()))));
     const clearOptionalChoice = () => setValue(question.id, allowMultiple ? [] : '', { shouldDirty: true, shouldTouch: true, shouldValidate: true });
     const choiceRegistration = register(question.id, rules);
     const chooseOption = (option: { value: string; label: string }) => {

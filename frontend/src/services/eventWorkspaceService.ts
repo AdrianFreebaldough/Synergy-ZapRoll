@@ -76,8 +76,9 @@ export interface AttendanceCheckInResponse {
 export interface WalkInEventFormResponse {
   data: {
     event: { id: string; name?: string; event_mode?: string; lifecycle?: string; timezone?: string; walkin_open?: boolean };
-    roles: Array<{ id: string; name: string; required_fields?: unknown; registration_capacity?: number }>;
-    sessions: Array<{ id: string; title?: string; venue?: string | null; starts_at?: string; ends_at?: string; capacity?: number; checkedIn?: number; remainingSeats?: number | null; full?: boolean }>;
+    walkin_template: unknown;
+    roles: Array<{ id: string; name: string; registration_capacity?: number; student_priority?: number }>;
+    sessions: Array<{ id: string; title?: string; venue?: string | null; starts_at?: string; ends_at?: string; capacity?: number; checkedIn?: number; remainingSeats?: number | null; full?: boolean; role_caps?: unknown }>;
   };
 }
 
