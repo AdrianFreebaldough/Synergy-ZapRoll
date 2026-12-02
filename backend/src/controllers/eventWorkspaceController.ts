@@ -1331,7 +1331,12 @@ function validateFeedbackAnswers(form: any, source: unknown) {
       continue;
     }
     const value = answers[id];
-    const privacyAccepted = value === true || ['agree', 'i agree'].includes(String(value ?? '').trim().toLowerCase());
+    const privacyAnswer = String(value ?? '').trim();
+    const privacyAccepted = value === true
+      || ['agree', 'i agree', 'yes', 'true'].includes(privacyAnswer.toLowerCase())
+      // Some evaluation templates submit their full affirmative privacy
+      // statement as the answer instead of a boolean consent value.
+      || /^i have read\b.*\band agree\b/i.test(privacyAnswer);
     if (question.required === true && (isEmpty(value) || (normalized(question.type) === 'privacy' && !privacyAccepted))) {
       errors[id] = `${question.label || id} is required.`;
       continue;

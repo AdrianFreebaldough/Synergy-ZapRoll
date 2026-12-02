@@ -104,7 +104,29 @@ const EvaluationPage: React.FC = () => {
       if (status === 425) setState('not-yet-open');
       else if (status === 410) setState('closed');
       else if (status === 409) setResult('duplicate');
-      else if (status === 400) { setSubmitError('Review the highlighted answers and try again.'); Object.entries(body.fields || {}).forEach(([key, message]) => methods.setError(key, { type: 'server', message: String(message) })); }
+      else if (status === 400) {
+        const fields = body.fields && typeof body.fields === 'object' ? body.fields as Record<string, unknown> : {};
+        const questionIds = new Set(pages.flatMap(page => (page.questions || []).map(question => question.id)));
+        let firstInvalidPage = -1;
+        for (const [key, message] of Object.entries(fields)) {
+          // Validation keys can refer to a question, a grid row (question.row),
+          // or its companion "Other" field. Attach the error to the visible question.
+          const questionId = [...questionIds]
+            .filter(id => key === id || key.startsWith(`${id}.`) || key === `${id}_other`)
+            .sort((a, b) => b.length - a.length)[0];
+          if (!questionId) continue;
+          const pageForQuestion = pages.findIndex(page => page.questions?.some(question => question.id === questionId));
+          if (pageForQuestion >= 0 && (firstInvalidPage < 0 || pageForQuestion < firstInvalidPage)) firstInvalidPage = pageForQuestion;
+          methods.setError(questionId, { type: 'server', message: String(message) });
+        }
+        if (firstInvalidPage >= 0) {
+          setPageIndex(firstInvalidPage);
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+        setSubmitError(Object.keys(fields).length
+          ? 'Some answers need attention. Review the highlighted questions and try again.'
+          : String(body.message || 'Some answers need attention. Review your responses and try again.'));
+      }
       else if (status === 403) setSubmitError(String(body.message || 'Feedback is available only to participants who checked in to this session. Open the evaluation link on your check-in device or contact the event organizers.'));
       else if (status === 503) setSubmitError('The feedback service is temporarily unavailable. Please try again shortly.');
       else if (status === 404) {
