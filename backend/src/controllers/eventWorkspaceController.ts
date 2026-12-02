@@ -637,21 +637,42 @@ export const getEventWorkspaceRoleForm = async (req: Request, res: Response) => 
       const venues = venuesResult.data || [];
       const venueNames = new Map(venues.map(venue => [String(venue.id), venue.name]));
       const now = Date.now();
-      const sessions = (sessionsResult.data || []).filter(session => {
-        if (session.attendance_open_override !== null && session.attendance_open_override !== undefined) return session.attendance_open_override === true;
-        const opensAt = Date.parse(String(session.checkin_opens_at || ''));
-        const endsAt = Date.parse(String(session.ends_at || ''));
-        return Number.isFinite(opensAt) && Number.isFinite(endsAt) && now >= opensAt && now < endsAt;
+      const timezone = event.timezone || 'Asia/Manila';
+      const localDateKey = (value: string | Date) => new Intl.DateTimeFormat('en-CA', {
+        timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+      }).format(value instanceof Date ? value : new Date(value));
+      const allSessions = sessionsResult.data || [];
+      const todayKey = localDateKey(new Date(now));
+      const scheduledDays = [...new Set(allSessions.map(session => localDateKey(String(session.starts_at))))].sort();
+      const dayNumberByDate = new Map(scheduledDays.map((date, index) => [date, index + 1]));
+      const todayDayNumber = dayNumberByDate.get(todayKey) ?? null;
+      const currentDay = todayDayNumber
+        ? { number: todayDayNumber, date: todayKey, label: `Day ${todayDayNumber}` }
+        : null;
+      const openSessions = allSessions.filter(session => {
+        const isOpen = session.attendance_open_override !== null && session.attendance_open_override !== undefined
+          ? session.attendance_open_override === true
+          : (() => {
+            const opensAt = Date.parse(String(session.checkin_opens_at || ''));
+            const endsAt = Date.parse(String(session.ends_at || ''));
+            return Number.isFinite(opensAt) && Number.isFinite(endsAt) && now >= opensAt && now < endsAt;
+          })();
+        if (!isOpen) return false;
+        const sessionEndDay = localDateKey(String(session.ends_at || session.starts_at));
+        return !(sessionEndDay < todayKey);
       }).map(session => {
         const checkedIn = Number(session.checkins?.[0]?.count || 0);
         const capacity = Number(session.capacity || 0);
-        const remainingSeats = capacity > 0 ? Math.max(0, capacity - checkedIn) : null;
+        const remainingSeats = Math.max(0, capacity - checkedIn);
+        const date = localDateKey(String(session.starts_at));
+        const dayNumber = dayNumberByDate.get(date) ?? null;
         return { id: session.id, title: session.title, venue: venueNames.get(String(session.venue_id)) || null,
-          starts_at: session.starts_at, ends_at: session.ends_at, capacity, checkedIn, remainingSeats,
+          startsAt: session.starts_at, endsAt: session.ends_at, date, dayNumber,
+          dayLabel: dayNumber ? `Day ${dayNumber}` : null, capacity, checkedIn, remainingSeats,
           full: capacity > 0 && remainingSeats === 0, role_caps: session.role_caps };
       });
       const { walkin_template: _storedTemplate, ...eventSummary } = event;
-      return res.status(200).json({ data: { event: eventSummary, walkin_template: hydrateWalkInRoleOptions(walkinTemplate, rolesResult.data || []), roles: rolesResult.data || [], venues, sessions } });
+      return res.status(200).json({ data: { event: eventSummary, walkin_template: hydrateWalkInRoleOptions(walkinTemplate, rolesResult.data || []), roles: rolesResult.data || [], venues, currentDay, requireSessionSelection: openSessions.length > 1, openSessions } });
     }
     if (type === 'pre-registration') {
       const databaseForm = await loadDatabaseRegistrationTemplate(roleId);
@@ -1711,7 +1732,8 @@ export const submitAttendanceCheckIn = async (req: Request, res: Response) => {
       if (error) {
         const status = /^PT400$/.test(error.code || '') ? 400 : /^PT404$/.test(error.code || '') ? 404 : /^PT409$|^23505$/.test(error.code || '') ? 409 : /^PT410$/.test(error.code || '') ? 410 : 503;
         const rawMessage = String(error.message || '');
-        const message = status === 409 && /student.*(registered|exist)|student number/i.test(rawMessage)
+        const message = error.code === 'PT410' || error.code === 'PT409' ? rawMessage
+          : status === 409 && /student.*(registered|exist)|student number/i.test(rawMessage)
           ? 'This student ID is already registered for this event.'
           : status === 409 && /email/i.test(rawMessage)
             ? 'This email address is already registered. Please use a different email address or contact the organizers for assistance.'

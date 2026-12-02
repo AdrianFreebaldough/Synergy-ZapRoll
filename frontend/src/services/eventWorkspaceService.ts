@@ -78,7 +78,9 @@ export interface WalkInEventFormResponse {
     event: { id: string; name?: string; event_mode?: string; lifecycle?: string; timezone?: string; walkin_open?: boolean };
     walkin_template: unknown;
     roles: Array<{ id: string; name: string; registration_capacity?: number; student_priority?: number }>;
-    sessions: Array<{ id: string; title?: string; venue?: string | null; starts_at?: string; ends_at?: string; capacity?: number; checkedIn?: number; remainingSeats?: number | null; full?: boolean; role_caps?: unknown }>;
+    currentDay: { number: number; date: string; label: string } | null;
+    requireSessionSelection: boolean;
+    openSessions: Array<{ id: string; title?: string; venue?: string | null; startsAt?: string; endsAt?: string; date?: string; dayNumber?: number | null; dayLabel?: string | null; capacity?: number; checkedIn?: number; remainingSeats?: number; full?: boolean; role_caps?: unknown }>;
   };
 }
 

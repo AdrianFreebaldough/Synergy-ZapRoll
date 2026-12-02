@@ -11,14 +11,14 @@ import { clearCheckInReceipt, readCheckInReceipt, storeCheckInReceipt } from '..
 
 type AnyRecord = Record<string, any>;
 type WalkInValues = { session_id: string; [key: string]: any };
-type Receipt = { sessionId: string; id: string; time: string; created: boolean; title?: string; name?: string; studentNumber?: string };
+type Receipt = { sessionId: string; id: string; time: string; created: boolean; sessionTitle?: string; venue?: string; name?: string; studentNumber?: string };
 
 function readReceipt(sessionId: string): Receipt | null {
   if (!sessionId || typeof window === 'undefined') return null;
   try {
     const value = readCheckInReceipt(sessionId);
     if (!value?.checkin_id || !Number.isFinite(Date.parse(String(value.checked_in_at || '')))) return null;
-    return { sessionId, id: String(value.checkin_id), time: String(value.checked_in_at), created: false, title: String(value.session_title || '') || undefined, name: String(value.participant_name || '') || undefined, studentNumber: String(value.student_number || '') || undefined };
+    return { sessionId, id: String(value.checkin_id), time: String(value.checked_in_at), created: false, sessionTitle: String(value.session_title || '') || undefined, venue: String(value.venue || '') || undefined, name: String(value.participant_name || '') || undefined, studentNumber: String(value.student_number || '') || undefined };
   } catch { return null; }
 }
 
@@ -112,10 +112,12 @@ const PublicWalkInPage: React.FC = () => {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [requestedSessionNotice, setRequestedSessionNotice] = useState('');
+  const [refreshKey, setRefreshKey] = useState(0);
   const methods = useForm<WalkInValues>({ defaultValues: { session_id: querySessionId } });
   const { register, handleSubmit, watch, formState: { isSubmitting } } = methods;
   const selectedSessionId = watch('session_id');
-  const session = (config?.sessions || []).find((item: AnyRecord) => item.id === selectedSessionId);
+  const openSessions: AnyRecord[] = config?.openSessions || [];
+  const session = openSessions.find((item: AnyRecord) => item.id === selectedSessionId);
   const walkinTemplate = config?.walkin_template;
   const walkinPages = useMemo(() => templatePages(walkinTemplate), [walkinTemplate]);
   const walkinQuestions = useMemo(() => walkinPages.flatMap(page => page.questions || []), [walkinPages]);
@@ -127,21 +129,15 @@ const PublicWalkInPage: React.FC = () => {
       if (!active) return;
       const data = result.data;
       setConfig(data);
-      const sessions = data.sessions || [];
-      const requested = querySessionId ? sessions.find((item: AnyRecord) => item.id === querySessionId) : null;
-      if (querySessionId && (!requested || requested.full)) {
-        setRequestedSessionNotice(requested?.full ? 'The requested session is currently full. Select another open session to continue.' : 'The requested session is currently closed or full. Select another open session to continue.');
-        methods.setValue('session_id', '');
-        setStatus('ready');
-        return;
-      }
-      const savedReceiptSession = sessions.find((item: AnyRecord) => readReceipt(String(item.id)));
-      const selected = requested || savedReceiptSession || sessions.find((item: AnyRecord) => !item.full);
-      setRequestedSessionNotice('');
+      const sessions: AnyRecord[] = data.openSessions || [];
+      const requested = querySessionId ? sessions.find(item => item.id === querySessionId && !item.full) : null;
+      if (querySessionId && !requested) setRequestedSessionNotice('The requested session is currently closed or full. Select an open session to continue.');
+      else setRequestedSessionNotice('');
+      const selected = data.requireSessionSelection ? null : requested || (sessions.length === 1 && !sessions[0].full ? sessions[0] : null);
       if (selected) {
         methods.setValue('session_id', selected.id);
         const saved = readReceipt(String(selected.id));
-        if (saved) setReceipt({ ...saved, title: selected.title });
+        if (saved) setReceipt({ ...saved, sessionTitle: selected.title, venue: selected.venue || undefined });
       } else {
         methods.setValue('session_id', '');
       }
@@ -153,7 +149,7 @@ const PublicWalkInPage: React.FC = () => {
       setStatus(code === 410 ? 'closed' : 'error');
     });
     return () => { active = false; };
-  }, [eventId, querySessionId, methods.setValue]);
+  }, [eventId, querySessionId, methods.setValue, refreshKey]);
 
   useEffect(() => {
     if (!selectedSessionId) { setReceipt(null); return; }
@@ -204,14 +200,18 @@ const PublicWalkInPage: React.FC = () => {
         ...(Object.keys(answers).length ? { answers } : {}),
       });
       const data = result.body?.data;
-      const saved: Receipt = { sessionId: values.session_id, id: String(data?.checkin_id || ''), time: String(data?.checked_in_at || ''), created: data?.created === true, title: session.title, name: fullName, studentNumber: studentNumber || undefined };
+      const saved: Receipt = { sessionId: values.session_id, id: String(data?.checkin_id || ''), time: String(data?.checked_in_at || ''), created: data?.created === true, sessionTitle: session.title, venue: session.venue || undefined, name: fullName, studentNumber: studentNumber || undefined };
       if (!saved.id || !Number.isFinite(Date.parse(saved.time))) throw new Error('The check-in response did not include a valid receipt.');
-      try { storeCheckInReceipt(saved.sessionId, { checkin_id: saved.id, checked_in_at: saved.time, participant_name: saved.name, session_title: saved.title, student_number: saved.studentNumber }); } catch { /* Keep the receipt visible in memory. */ }
+      try { storeCheckInReceipt(saved.sessionId, { checkin_id: saved.id, checked_in_at: saved.time, participant_name: saved.name, session_title: saved.sessionTitle, venue: saved.venue, student_number: saved.studentNumber }); } catch { /* Keep the receipt visible in memory. */ }
       setReceipt(saved);
     } catch (error: any) {
       const body = error.response?.data || {};
       setFieldErrors(body.fields || {});
-      if (error.response?.status === 410) { setStatus('closed'); return; }
+      if (error.response?.status === 410 || error.response?.status === 409) {
+        setPageError(String(body.message || 'The selected session could not accept this check-in.'));
+        setPageErrorKind(error.response.status === 409 ? 'capacity' : 'error');
+        return;
+      }
       if (/capacity|full/i.test(String(body.message || ''))) {
         setPageErrorKind('capacity');
         setPageError('This session or participant category has reached capacity. Please select another available session or ask the check-in desk for assistance.');
@@ -226,18 +226,28 @@ const PublicWalkInPage: React.FC = () => {
   if (status === 'closed') return <PublicStatusCard title="Walk-In Check-In is Closed" description="Walk-in registration is not currently available for this event. Please contact the event organizers for assistance." tone="warning" statusLabel="Closed" />;
   if (status === 'error') return <PublicStatusCard title="Walk-In Form Unavailable" description={pageError || 'We could not load this form. Please verify the link or contact the event organizers.'} tone="error" statusLabel="Unavailable" actionLabel="Try Again" onAction={() => window.location.reload()} />;
   if (receipt && receipt.sessionId === selectedSessionId) return <PublicStatusCard title={receipt.created ? 'Check-in Confirmed' : 'Already Checked In'} description={receipt.created ? 'Your attendance has been recorded for this session.' : 'Your original attendance record is saved for this session.'} tone="success" statusLabel="Attendance Recorded" actionLabel="Check In Another Participant" onAction={() => { clearCheckInReceipt(receipt.sessionId); setReceipt(null); methods.reset({ session_id: selectedSessionId }); }}>
-    <p>{receipt.title || 'Selected session'}</p>{receipt.name && <p>{receipt.name}</p>}{receipt.studentNumber && <p className="mt-1 text-sm text-app-text-secondary">Student No.: {receipt.studentNumber}</p>}<p className="mt-2 text-xs text-app-text-muted">Checked in {new Date(receipt.time).toLocaleString()}</p><p className="mt-4 border-t border-white/10 pt-4 text-sm text-app-text-secondary">{receipt.studentNumber ? 'Please take a screenshot of this confirmation page and keep your student number handy for your records.' : 'Please take a screenshot of this confirmation page for your records.'}</p>
+    <div className="rounded-xl border border-emerald-300/20 bg-emerald-300/[0.06] p-4 text-left"><p className="text-lg font-bold text-white">{receipt.sessionTitle || 'Confirmed session'}</p><p className="mt-1 text-sm font-medium text-emerald-100">{receipt.venue || 'Venue not specified'}</p></div>{receipt.name && <p className="mt-3">{receipt.name}</p>}{receipt.studentNumber && <p className="mt-1 text-sm text-app-text-secondary">Student No.: {receipt.studentNumber}</p>}<p className="mt-2 text-xs text-app-text-muted">Checked in {new Date(receipt.time).toLocaleString()}</p><p className="mt-4 border-t border-white/10 pt-4 text-sm text-app-text-secondary">{receipt.studentNumber ? 'Please take a screenshot of this confirmation page and keep your student number handy for your records.' : 'Please take a screenshot of this confirmation page for your records.'}</p>
   </PublicStatusCard>;
 
   return <main className="glass-card mx-auto max-w-3xl p-5 md:p-8">
     {walkinTemplate?.title && <h1 className="text-xl font-bold text-white">{walkinTemplate.title}</h1>}
     {walkinTemplate?.description && <p className="mt-2 whitespace-pre-wrap text-sm text-app-text-secondary">{walkinTemplate.description}</p>}
+    {config?.currentDay && <span className="mt-3 inline-flex rounded-full border border-sky-300/20 bg-sky-300/[0.08] px-3 py-1 text-xs font-semibold text-sky-100">{config.currentDay.label}</span>}
     {requestedSessionNotice && <PublicStatusCard className="mt-4" title="Requested Session Unavailable" description="The session in this link is currently closed or full. Choose another available session or contact the event check-in desk." tone="warning" statusLabel="Session Notice" />}
     {pageError && <PublicStatusCard className="mt-4" title={pageErrorKind === 'capacity' ? 'Capacity Reached' : 'Unable to Complete Check-In'} description={pageError} tone={pageErrorKind === 'capacity' ? 'warning' : 'error'} statusLabel={pageErrorKind === 'capacity' ? 'Capacity' : 'Submission'} />}
-    {requestedSessionNotice ? <PublicStatusCard className="mt-5" title="Requested Session Unavailable" description={requestedSessionNotice} tone="warning" statusLabel="Unavailable" /> : !session ? <PublicStatusCard className="mt-5" title="No Sessions Available" description="There are no sessions currently accepting walk-in check-ins. Please check with the event organizers." tone="info" statusLabel="Information" /> : <FormProvider {...methods}><form className="mt-5 space-y-5" onSubmit={handleSubmit(submit)} noValidate>
-      <input type="hidden" {...register('session_id', { required: true })} />
+    {openSessions.length === 0 ? <PublicStatusCard className="mt-6" title="No sessions are currently open for walk-in check-in." tone="info" statusLabel="No Open Sessions" actionLabel="Refresh" onAction={() => { setPageError(''); setRefreshKey(key => key + 1); }} /> : <FormProvider {...methods}><form className="mt-5 space-y-5" onSubmit={handleSubmit(submit)} noValidate>
+      <fieldset className="space-y-3" aria-label="Select the session to attend"><legend className="mb-2 text-sm font-semibold text-white">Select your session</legend>{openSessions.map((item, index) => {
+        const start = item.startsAt ? new Intl.DateTimeFormat(undefined, { timeZone: 'Asia/Manila', hour: 'numeric', minute: '2-digit' }).format(new Date(item.startsAt)) : '';
+        const end = item.endsAt ? new Intl.DateTimeFormat(undefined, { timeZone: 'Asia/Manila', hour: 'numeric', minute: '2-digit' }).format(new Date(item.endsAt)) : '';
+        const id = `walkin-session-${index}`;
+        return <label key={item.id} htmlFor={id} className={`flex gap-3 rounded-xl border p-4 transition-colors ${selectedSessionId === item.id ? 'border-app-primary bg-app-primary/10' : 'border-white/10 bg-white/[0.02]'} ${item.full ? 'cursor-not-allowed opacity-55' : 'cursor-pointer hover:bg-white/[0.05]'}`}>
+          <input id={id} type="radio" value={item.id} disabled={item.full} {...register('session_id', { required: true })} className="mt-1 accent-app-primary" />
+          <span className="min-w-0 flex-1"><span className="block font-semibold text-white">{item.title || 'Session'}</span><span className="mt-1 block text-sm text-app-text-secondary">{item.venue || 'Venue not specified'}</span><span className="mt-1 block text-xs text-app-text-muted">{start}{start && end ? ' – ' : ''}{end} · Asia/Manila</span></span>
+          <span className={`shrink-0 self-center text-xs font-semibold ${item.full ? 'text-rose-200' : 'text-emerald-200'}`}>{item.full ? 'Full' : item.capacity > 0 ? `${item.remainingSeats} seats left` : 'Open'}</span>
+        </label>;
+      })}</fieldset>
       {walkinPages.map(page => <section key={page.id || page.title} className="space-y-4 border-t border-white/10 pt-4">{page.title && page.title !== walkinTemplate?.title && <h2 className="text-base font-semibold text-white">{page.title}</h2>}{page.description && page.description !== walkinTemplate?.description && <p className="whitespace-pre-wrap text-sm text-app-text-secondary">{page.description}</p>}{(page.questions || []).map((question: AnyRecord) => <div key={question.id}><DynamicQuestionRenderer question={question as any} />{fieldErrors[question.id] && <p role="alert" className="mt-1 text-xs text-app-danger">{fieldErrors[question.id]}</p>}</div>)}</section>)}
-      <LoadingButton type="submit" isLoading={isSubmitting} loadingText="Submitting…">CHECK IN</LoadingButton>
+      <LoadingButton type="submit" isLoading={isSubmitting} disabled={!session || session.full} loadingText="Submitting…">CHECK IN</LoadingButton>
     </form></FormProvider>}
   </main>;
 };
